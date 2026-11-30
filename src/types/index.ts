@@ -70,6 +70,8 @@ export interface StaffMember {
   monthlyLoanDeduction?: number; // Automatic monthly repayment collected from salary
   autoLoanDeduct?: boolean; // Whether repayment is automatically collected from overall monthly salary
   photo?: string; // Base64 data URL
+  faceDescriptor?: number[]; // 128-d biometric facial feature embedding
+  faceEnrolled?: boolean; // Whether face recognition is registered
   aadhaarNumber?: string; // 12-digit Aadhaar Card Number
   aadhaarCard?: string; // Cloudinary URL or fallback image
   notes?: string;
@@ -86,7 +88,33 @@ export interface AttendanceRecord {
   inTime?: string; // e.g. "09:00"
   outTime?: string; // e.g. "18:00"
   ot: number; // OT hours (0, 0.5, 1, 1.5, etc.)
+  verificationMode?: 'manual' | 'face'; // How attendance was marked
   notes?: string;
+}
+
+export interface EnrolledFaceStaff {
+  id: string;
+  name: string;
+  branchId?: string;
+  photo?: string;
+  faceDescriptor: number[];
+}
+
+export interface FaceMarkResult {
+  success: boolean;
+  actionTaken?: 'check-in' | 'check-out' | 'none';
+  alreadyCompleted?: boolean;
+  conflict?: boolean;
+  duplicateBlocked?: boolean;
+  currentStatus?: string;
+  message?: string;
+  data?: AttendanceRecord;
+  staff?: {
+    id: string;
+    name: string;
+    designation: string;
+    photo?: string;
+  };
 }
 
 export type PaymentMethod = 'Bank Transfer' | 'Cash' | 'UPI' | 'Cheque' | 'Split';

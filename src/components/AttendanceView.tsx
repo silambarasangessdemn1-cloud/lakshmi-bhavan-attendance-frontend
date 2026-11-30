@@ -14,7 +14,9 @@ import {
   X,
   Sparkles,
   Loader2,
+  ScanFace,
 } from 'lucide-react';
+import { FaceAttendanceModal } from './FaceAttendanceModal';
 import { useStaff } from '../context/StaffContext';
 import { AttendanceRecord, AttendanceStatus } from '../types';
 import { StaffAvatar } from './StaffAvatar';
@@ -45,6 +47,7 @@ export const AttendanceView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<AttendanceStatus | 'all'>('all');
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
+  const [isFaceAttendanceOpen, setIsFaceAttendanceOpen] = useState<boolean>(false);
 
   // Draft attendance state for selectedDate (NOT automatic save)
   const [draftRecords, setDraftRecords] = useState<Record<string, AttendanceRecord>>({});
@@ -443,7 +446,17 @@ export const AttendanceView: React.FC = () => {
             </div>
 
             {/* Save Attendance & Mark All Action buttons */}
-            <div className="flex items-center justify-between md:justify-end gap-2.5">
+            <div className="flex flex-wrap items-center justify-between md:justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsFaceAttendanceOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 rounded-lg transition-all whitespace-nowrap shadow-xs shadow-indigo-600/20 cursor-pointer"
+                title="Scan faces using webcam to mark attendance"
+              >
+                <ScanFace className="w-3.5 h-3.5 text-indigo-200" />
+                <span>Face Recognition Attendance</span>
+              </button>
+
               <button
                 type="button"
                 onClick={handleMarkAllPresent}
@@ -969,6 +982,15 @@ export const AttendanceView: React.FC = () => {
             Tip: In the Monthly Sheet, click on any date cell to quickly cycle its status (P → H → A → L → Clear).
           </p>
         </div>
+      )}
+
+      {/* Face Recognition Attendance Modal */}
+      {isFaceAttendanceOpen && (
+        <FaceAttendanceModal
+          isOpen={isFaceAttendanceOpen}
+          onClose={() => setIsFaceAttendanceOpen(false)}
+          selectedDate={selectedDate}
+        />
       )}
     </div>
   );

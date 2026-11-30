@@ -27,6 +27,7 @@ import {
   FileText,
   ExternalLink,
   ArrowRightLeft,
+  ScanFace,
 } from 'lucide-react';
 import { StaffMember, PayrollCalculation } from '../types';
 import { useStaff } from '../context/StaffContext';
@@ -34,6 +35,7 @@ import { StaffAvatar } from './StaffAvatar';
 import { StaffLedgerSheet } from './StaffLedgerSheet';
 import { PayslipPrintModal } from './PayslipPrintModal';
 import { AdvanceLoanModal } from './AdvanceLoanModal';
+import { FaceRegistrationModal } from './FaceRegistrationModal';
 import {
   formatCurrency,
   formatDatePretty,
@@ -74,6 +76,7 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
     settings,
     deleteStaff,
     showToast,
+    staff: staffList,
   } = useStaff();
 
   const [copiedAccount, setCopiedAccount] = useState(false);
@@ -84,6 +87,7 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
   const [advanceModalType, setAdvanceModalType] = useState<'advance' | 'advance_repay'>('advance');
   const [isLoanModalOpen, setIsLoanModalOpen] = useState(false);
   const [loanModalType, setLoanModalType] = useState<'loan_issue' | 'loan_repay'>('loan_issue');
+  const [isFaceModalOpen, setIsFaceModalOpen] = useState(false);
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -94,6 +98,8 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
   }, [isOpen, onClose]);
 
   if (!isOpen || !staff) return null;
+
+  const currentStaff = staffList.find((s) => s.id === staff.id) || staff;
 
   const loanBal = getStaffLoanBalance(staff.id);
   const currentMonthAdvances = getStaffAdvancesForMonth(staff.id, selectedMonth);
@@ -233,6 +239,22 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
                   <span className="hidden sm:inline">Transfer Branch</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setIsFaceModalOpen(true)}
+                className={`px-2.5 py-1.5 rounded-xl transition-all shadow-xs cursor-pointer flex items-center gap-1.5 text-xs font-bold ${
+                  currentStaff.faceEnrolled
+                    ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-400/40'
+                    : 'bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white border border-white/20'
+                }`}
+                title={currentStaff.faceEnrolled ? 'Face Registered (Click to Manage)' : 'Register Face Biometrics'}
+              >
+                <ScanFace className="w-3.5 h-3.5 text-emerald-400" />
+                <span className="hidden sm:inline">
+                  {currentStaff.faceEnrolled ? 'Face Enrolled' : 'Register Face'}
+                </span>
+              </button>
 
               <button
                 type="button"
@@ -927,6 +949,15 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
           staff={staff}
           defaultType={loanModalType}
           mode="loan"
+        />
+      )}
+
+      {/* Face Registration Modal */}
+      {isFaceModalOpen && (
+        <FaceRegistrationModal
+          isOpen={isFaceModalOpen}
+          onClose={() => setIsFaceModalOpen(false)}
+          staff={currentStaff}
         />
       )}
 

@@ -7,6 +7,7 @@ import {
   PayrollCalculation,
   LoanAdvanceEntry,
   TransferRequest,
+  FaceMarkResult,
 } from '../types';
 import { defaultCompanySettings } from '../utils/companyDefaults';
 import { getCurrentMonth } from '../utils/formatters';
@@ -47,6 +48,13 @@ interface StaffContextType {
   replaceDateAttendance: (date: string, records: AttendanceRecord[]) => Promise<void>;
   markAllPresentForDate: (date: string) => Promise<void>;
   deleteAttendance: (staffId: string, date: string) => Promise<void>;
+  recordFaceAttendance: (
+    staffId: string,
+    action?: 'auto' | 'check-in' | 'check-out',
+    overrideStatus?: boolean
+  ) => Promise<FaceMarkResult>;
+  enrollStaffFace: (staffId: string, descriptor: number[]) => Promise<{ success: boolean; message?: string }>;
+  deleteStaffFace: (staffId: string) => Promise<{ success: boolean; message?: string }>;
   getAttendanceForStaffAndMonth: (staffId: string, month: string) => AttendanceRecord[];
   getAttendanceForDate: (date: string) => AttendanceRecord[];
 
@@ -453,6 +461,67 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const recordFaceAttendance = async (
+    staffId: string,
+    action: 'auto' | 'check-in' | 'check-out' = 'auto',
+    overrideStatus: boolean = false
+  ): Promise<FaceMarkResult> => {
+    try {
+      const res = await api.markFaceAttendance(staffId, action, overrideStatus);
+      if (res.success && res.data) {
+        const updatedRecord = res.data;
+        setAttendance((prev) => {
+          const idx = prev.findIndex(
+            (a) => a.staffId === updatedRecord.staffId && a.date === updatedRecord.date
+          );
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = updatedRecord;
+            return next;
+          }
+          return [...prev, updatedRecord];
+        });
+      }
+      return res;
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err.message || 'Failed to record face attendance',
+      };
+    }
+  };
+
+  const enrollStaffFace = async (
+    staffId: string,
+    descriptor: number[]
+  ): Promise<{ success: boolean; message?: string }> => {
+    try {
+      await api.enrollStaffFace(staffId, descriptor);
+      setStaff((prev) =>
+        prev.map((s) => (s.id === staffId ? { ...s, faceEnrolled: true, faceDescriptor: descriptor } : s))
+      );
+      showToast('Face enrolled successfully', 'success', 'Face Registration');
+      return { success: true };
+    } catch (err: any) {
+      showToast(err.message || 'Failed to enroll face', 'error', 'Face Registration');
+      return { success: false, message: err.message };
+    }
+  };
+
+  const deleteStaffFace = async (staffId: string): Promise<{ success: boolean; message?: string }> => {
+    try {
+      await api.deleteStaffFace(staffId);
+      setStaff((prev) =>
+        prev.map((s) => (s.id === staffId ? { ...s, faceEnrolled: false, faceDescriptor: undefined } : s))
+      );
+      showToast('Face registration removed', 'info', 'Face Registration');
+      return { success: true };
+    } catch (err: any) {
+      showToast(err.message || 'Failed to delete face registration', 'error', 'Face Registration');
+      return { success: false, message: err.message };
+    }
+  };
+
   const getAttendanceForStaffAndMonth = (staffId: string, month: string): AttendanceRecord[] => {
     return attendance.filter((a) => a.staffId === staffId && a.date.startsWith(month));
   };
@@ -820,6 +889,9 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         replaceDateAttendance,
         markAllPresentForDate,
         deleteAttendance,
+        recordFaceAttendance,
+        enrollStaffFace,
+        deleteStaffFace,
         getAttendanceForStaffAndMonth,
         getAttendanceForDate,
         addLoanAdvance,

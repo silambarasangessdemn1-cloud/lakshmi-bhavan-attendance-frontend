@@ -7,11 +7,12 @@ import {
   Branch,
   User,
   TransferRequest,
+  EnrolledFaceStaff,
+  FaceMarkResult,
 } from '../types';
 
-// Common centralized API endpoint for Shree Lakshmi Bhavan Staff & Payroll Manager
-// Automatically connects to Render production backend (or VITE_API_URL override)
-const DEFAULT_API_BASE = 'https://lakshmi-bhavan-attendance-backend.onrender.com/api';
+// Centralized API base URL pointing to local Express backend on port 5050
+const DEFAULT_API_BASE = 'http://localhost:5050/api';
 const RAW_API_BASE = (import.meta.env.VITE_API_URL as string) || DEFAULT_API_BASE;
 
 export const API_BASE = RAW_API_BASE.replace(/\/+$/, '');
@@ -239,6 +240,35 @@ export const api = {
     });
   },
 
+  getStaffFaceDescriptors: async (branchId?: string): Promise<EnrolledFaceStaff[]> => {
+    const query = new URLSearchParams();
+    if (branchId && branchId !== 'all') query.set('branchId', branchId);
+    const qs = query.toString() ? `?${query.toString()}` : '';
+    const res = await request<ApiResponse<EnrolledFaceStaff[]>>(`/staff/face-descriptors${qs}`);
+    return res.data || [];
+  },
+
+  enrollStaffFace: async (id: string, descriptor: number[]): Promise<{ id: string; faceEnrolled: boolean }> => {
+    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean }>>(
+      `/staff/${encodeURIComponent(id)}/enroll-face`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ descriptor }),
+      }
+    );
+    return res.data!;
+  },
+
+  deleteStaffFace: async (id: string): Promise<{ id: string; faceEnrolled: boolean }> => {
+    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean }>>(
+      `/staff/${encodeURIComponent(id)}/enroll-face`,
+      {
+        method: 'DELETE',
+      }
+    );
+    return res.data!;
+  },
+
   // Branch Transfer Requests
   getTransferRequests: async (params?: { status?: string; branchId?: string }): Promise<TransferRequest[]> => {
     try {
@@ -325,6 +355,17 @@ export const api = {
     const query = new URLSearchParams({ staffId, date });
     await request<ApiResponse>(`/attendance?${query.toString()}`, {
       method: 'DELETE',
+    });
+  },
+
+  markFaceAttendance: async (
+    staffId: string,
+    action: 'auto' | 'check-in' | 'check-out' = 'auto',
+    overrideStatus: boolean = false
+  ): Promise<FaceMarkResult> => {
+    return request<FaceMarkResult>('/attendance/face-mark', {
+      method: 'POST',
+      body: JSON.stringify({ staffId, action, overrideStatus }),
     });
   },
 

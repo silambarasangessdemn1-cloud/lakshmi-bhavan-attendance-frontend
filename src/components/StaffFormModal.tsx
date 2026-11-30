@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
+import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2, ScanFace } from 'lucide-react';
+import { FaceRegistrationModal } from './FaceRegistrationModal';
 import { StaffMember } from '../types';
 import { useStaff } from '../context/StaffContext';
 import { useAuth } from '../context/AuthContext';
@@ -24,6 +25,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
   const aadhaarFileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState<boolean>(false);
   const [uploadingAadhaar, setUploadingAadhaar] = useState<boolean>(false);
+  const [isFaceRegOpen, setIsFaceRegOpen] = useState<boolean>(false);
 
   const defaultBranchId =
     (isBranchAdmin ? user?.branchId : activeBranchId !== 'all' ? activeBranchId : branches[0]?.id) || '';
@@ -358,6 +360,30 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
               <p className="text-[11px] text-slate-400 mt-1">
                 JPG, PNG or WEBP up to 10MB. Stored directly on Cloudinary.
               </p>
+
+              {staffToEdit && (
+                <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-200/80">
+                  <button
+                    type="button"
+                    onClick={() => setIsFaceRegOpen(true)}
+                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
+                      staffToEdit.faceEnrolled
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <ScanFace className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>
+                      {staffToEdit.faceEnrolled ? 'Face Registered (Manage)' : 'Register Face Biometrics'}
+                    </span>
+                  </button>
+                  {staffToEdit.faceEnrolled && (
+                    <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">
+                      &bull; Biometrics Active
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -918,6 +944,18 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
           </div>
         </form>
       </div>
+
+      {/* Face Registration Modal */}
+      {isFaceRegOpen && staffToEdit && (
+        <FaceRegistrationModal
+          isOpen={isFaceRegOpen}
+          onClose={() => setIsFaceRegOpen(false)}
+          staff={staffToEdit}
+          onSuccess={() => {
+            setFormData((prev) => ({ ...prev, faceEnrolled: true }));
+          }}
+        />
+      )}
     </div>
   );
 };

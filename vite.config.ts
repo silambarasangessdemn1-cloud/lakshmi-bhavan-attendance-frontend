@@ -19,9 +19,9 @@ export default defineConfig(() => {
       host: '0.0.0.0',
       proxy: {
         '/api': {
-          target: 'https://lakshmi-bhavan-attendance-backend.onrender.com',
+          target: 'http://localhost:5050',
           changeOrigin: true,
-          secure: true,
+          secure: false,
         },
       },
     },
