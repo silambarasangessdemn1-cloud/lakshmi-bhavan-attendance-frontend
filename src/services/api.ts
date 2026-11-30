@@ -12,7 +12,8 @@ import {
 } from '../types';
 
 // Centralized API base URL pointing to local Express backend on port 5050
-const DEFAULT_API_BASE = 'http://localhost:5050/api';
+const DEFAULT_API_BASE = 'https://lakshmi-bhavan-attendance-backend.onrender.com/api';
+// const DEFAULT_API_BASE = 'http://localhost:5050/api';
 const RAW_API_BASE = (import.meta.env.VITE_API_URL as string) || DEFAULT_API_BASE;
 
 export const API_BASE = RAW_API_BASE.replace(/\/+$/, '');
