@@ -113,8 +113,10 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const resumeTimerRef = useRef<number | null>(null);
   const matchHistoryRef = useRef<{ staffId: string; count: number }>({ staffId: '', count: 0 });
   const isPausedRef = useRef<boolean>(false);
+  const isSubmittingRef = useRef<boolean>(false);
   const isComponentMounted = useRef<boolean>(true);
   const lastLogTimeRef = useRef<number>(0);
 
@@ -124,6 +126,11 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   const thresholdRef = useRef<number>(threshold);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const attendanceActionRef = useRef<'auto' | 'check-in' | 'check-out'>(attendanceAction);
+  const recordFaceAttendanceRef = useRef(recordFaceAttendance);
+  const showToastRef = useRef(showToast);
+  const submitFaceAttendanceRef = useRef<(candidate: MatchCandidate, overrideStatus?: boolean) => Promise<void>>(
+    async () => {}
+  );
 
   useEffect(() => {
     enrolledRosterRef.current = enrolledRoster;
@@ -141,12 +148,25 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     attendanceActionRef.current = attendanceAction;
   }, [attendanceAction]);
 
+  useEffect(() => {
+    recordFaceAttendanceRef.current = recordFaceAttendance;
+  }, [recordFaceAttendance]);
+
+  useEffect(() => {
+    showToastRef.current = showToast;
+  }, [showToast]);
+
   // Stop camera tracks cleanly
   const stopCamera = useCallback(() => {
     if (animFrameRef.current) {
       cancelAnimationFrame(animFrameRef.current);
       animFrameRef.current = null;
     }
+    if (resumeTimerRef.current) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+    isSubmittingRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
@@ -208,8 +228,15 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
   // Reload roster when branch selector changes
   const handleBranchChange = (newBranchId: string) => {
+    if (resumeTimerRef.current) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
     setSelectedBranchId(newBranchId);
     matchHistoryRef.current = { staffId: '', count: 0 };
+    isPausedRef.current = false;
+    setResultMessage(null);
+    setConflictPrompt(null);
     setMatchedCandidate(null);
     setCandidateStaff(null);
     loadRoster(newBranchId);
@@ -363,7 +390,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           setDetectionFeedback(`Matching ${match.name} (${match.confidencePercent}% confidence, dist: ${match.distance.toFixed(2)})...`);
 
           if (isHighConfidence || matchHistoryRef.current.count >= 2) {
-            console.log('[FaceAttendance Diagnostics] ✅ Face Match Accepted:', {
+            console.log('[FaceAttendance Diagnostics] ✅ Face Match Accepted (Auto-Recording):', {
               staffId: match.staffId,
               name: match.name,
               distance: match.distance.toFixed(4),
@@ -371,10 +398,11 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             });
 
             const foundStaff = currentRoster.find((s) => s.id === match.staffId) || null;
+            isPausedRef.current = true; // Pause loop immediately to prevent duplicate triggers
             setMatchedCandidate(match);
             setCandidateStaff(foundStaff);
-            isPausedRef.current = true; // Pause loop during confirmation
-            if (soundEnabledRef.current) playChime(true);
+            setDetectionFeedback(`Matched ${match.name} — Recording attendance...`);
+            void submitFaceAttendanceRef.current(match, false);
           }
         } else {
           // If best match distance was close but exceeded threshold, provide transparent feedback
@@ -399,25 +427,34 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     animFrameRef.current = requestAnimationFrame(loop);
   };
 
-  // Submit attendance to backend
-  const handleConfirmAttendance = async (overrideStatus = false) => {
-    if (!matchedCandidate) return;
+  // Submit attendance to backend (auto-triggered on face match, or manually on conflict override)
+  const submitFaceAttendance = useCallback(async (candidate: MatchCandidate, overrideStatus = false) => {
+    if (isSubmittingRef.current) return;
 
+    isSubmittingRef.current = true;
     setIsProcessing(true);
+
+    if (resumeTimerRef.current) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+
     try {
-      const res: FaceMarkResult = await recordFaceAttendance(
-        matchedCandidate.staffId,
+      const res: FaceMarkResult = await recordFaceAttendanceRef.current(
+        candidate.staffId,
         attendanceActionRef.current,
         overrideStatus
       );
 
+      if (!isComponentMounted.current) return;
+
       if (res.conflict) {
         setConflictPrompt({
-          staffId: matchedCandidate.staffId,
-          staffName: matchedCandidate.name,
+          staffId: candidate.staffId,
+          staffName: candidate.name,
           status: res.currentStatus || 'absent',
         });
-        setIsProcessing(false);
+        if (soundEnabledRef.current) playChime(false);
         return;
       }
 
@@ -427,28 +464,29 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           title: 'Duplicate Scan Blocked',
           description: res.message || 'Check-in was recorded just now. Please wait before checking out.',
         });
-        if (soundEnabled) playChime(false);
+        if (soundEnabledRef.current) playChime(false);
       } else if (res.alreadyCompleted) {
         setResultMessage({
           type: 'info',
           title: 'Attendance Completed Today',
-          description: res.message || `Today's attendance for ${matchedCandidate.name} is already finished.`,
+          description: res.message || `Today's attendance for ${candidate.name} is already finished.`,
         });
-        if (soundEnabled) playChime(true);
+        if (soundEnabledRef.current) playChime(true);
       } else if (res.success) {
         const actionLabel = res.actionTaken === 'check-out' ? 'Check-Out' : 'Check-In';
         setResultMessage({
           type: 'success',
           title: `${actionLabel} Verified!`,
-          description: res.message || `${matchedCandidate.name} successfully recorded via face recognition.`,
+          description: res.message || `${candidate.name} successfully recorded via face recognition.`,
         });
-        if (soundEnabled) playChime(true);
+        if (soundEnabledRef.current) playChime(true);
       } else {
         setResultMessage({
           type: 'warning',
           title: 'Could Not Record',
           description: res.message || 'An error occurred while logging attendance.',
         });
+        if (soundEnabledRef.current) playChime(false);
       }
 
       // Clear candidate state
@@ -457,7 +495,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       setConflictPrompt(null);
 
       // Auto-resume scanner after 3 seconds cooldown
-      setTimeout(() => {
+      resumeTimerRef.current = window.setTimeout(() => {
         if (isComponentMounted.current) {
           setResultMessage(null);
           matchHistoryRef.current = { staffId: '', count: 0 };
@@ -465,13 +503,28 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         }
       }, 3000);
     } catch (err: any) {
-      showToast(err.message || 'Network error recording attendance', 'error');
+      if (!isComponentMounted.current) return;
+      showToastRef.current(err.message || 'Network error recording attendance', 'error');
+      if (soundEnabledRef.current) playChime(false);
       isPausedRef.current = false;
+      matchHistoryRef.current = { staffId: '', count: 0 };
       setMatchedCandidate(null);
       setCandidateStaff(null);
     } finally {
-      setIsProcessing(false);
+      isSubmittingRef.current = false;
+      if (isComponentMounted.current) {
+        setIsProcessing(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    submitFaceAttendanceRef.current = submitFaceAttendance;
+  }, [submitFaceAttendance]);
+
+  const handleConfirmAttendance = async (overrideStatus = false) => {
+    if (!matchedCandidate) return;
+    await submitFaceAttendance(matchedCandidate, overrideStatus);
   };
 
   // Resume scanning without recording
@@ -680,7 +733,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             </div>
           )}
 
-          {/* Candidate Matched Confirmation Panel */}
+          {/* Candidate Matched Auto-Recording Panel */}
           {matchedCandidate && candidateStaff && !conflictPrompt && !resultMessage && (
             <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-teal-50 to-white border-2 border-emerald-400/80 rounded-2xl shadow-md space-y-3 animate-in fade-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between">
@@ -693,43 +746,21 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center gap-4">
-                <StaffAvatar name={candidateStaff.name} photo={candidateStaff.photo} size="lg" />
-                <div className="flex-1 min-w-0">
-                  <h3 className="text-base font-bold text-slate-900 truncate">{candidateStaff.name}</h3>
-                  <p className="text-xs text-slate-500 font-mono mt-0.5">
-                    ID: {candidateStaff.id}
-                  </p>
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-4 min-w-0">
+                  <StaffAvatar name={candidateStaff.name} photo={candidateStaff.photo} size="lg" />
+                  <div className="flex-1 min-w-0">
+                    <h3 className="text-base font-bold text-slate-900 truncate">{candidateStaff.name}</h3>
+                    <p className="text-xs text-slate-500 font-mono mt-0.5">
+                      ID: {candidateStaff.id}
+                    </p>
+                  </div>
                 </div>
-              </div>
 
-              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-emerald-100">
-                <button
-                  type="button"
-                  onClick={handleCancelMatch}
-                  disabled={isProcessing}
-                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
-                >
-                  Not Them (Cancel)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleConfirmAttendance(false)}
-                  disabled={isProcessing}
-                  className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {isProcessing ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Saving...</span>
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Confirm &amp; Record Attendance</span>
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shrink-0 shadow-xs">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>Recording Attendance...</span>
+                </div>
               </div>
             </div>
           )}
