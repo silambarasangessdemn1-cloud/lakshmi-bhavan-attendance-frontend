@@ -15,6 +15,8 @@ import { useStaff } from '../context/StaffContext';
 import {
   loadFaceRecognitionModels,
   detectFaceInVideo,
+  averageFaceDescriptors,
+  isValidFaceDescriptor,
   FaceDetectionResult,
 } from '../utils/faceRecognition';
 import { StaffAvatar } from './StaffAvatar';
@@ -50,24 +52,28 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     descriptor: null,
   });
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [captureProgress, setCaptureProgress] = useState<{ current: number; total: number } | null>(null);
   const [registrationSuccess, setRegistrationSuccess] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const animFrameRef = useRef<number | null>(null);
+  const scanTimerRef = useRef<number | null>(null);
+  const isCapturingBurstRef = useRef<boolean>(false);
   const isComponentMounted = useRef<boolean>(true);
 
   // Stop camera tracks cleanly
   const stopCamera = useCallback(() => {
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
+    if (scanTimerRef.current) {
+      window.clearTimeout(scanTimerRef.current);
+      scanTimerRef.current = null;
     }
+    isCapturingBurstRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
     setCameraActive(false);
+    setCaptureProgress(null);
   }, []);
 
   // Initialize or reset view mode based on existing enrollment
@@ -152,51 +158,124 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     };
   }, [isOpen, mode, stopCamera]);
 
-  // Real-time detection loop
+  // Real-time detection loop (throttled after each inference to keep camera smooth)
   const startDetectionLoop = () => {
     const loop = async () => {
-      if (!videoRef.current || !streamRef.current || videoRef.current.paused || videoRef.current.ended) {
+      if (
+        !videoRef.current ||
+        !streamRef.current ||
+        videoRef.current.paused ||
+        videoRef.current.ended ||
+        !isComponentMounted.current
+      ) {
+        return;
+      }
+
+      if (isCapturingBurstRef.current) {
+        scanTimerRef.current = window.setTimeout(loop, 150);
         return;
       }
 
       try {
-        const result: FaceDetectionResult | null = await detectFaceInVideo(videoRef.current);
-        if (isComponentMounted.current) {
-          if (result) {
+        const result: FaceDetectionResult = await detectFaceInVideo(videoRef.current);
+        if (isComponentMounted.current && !isCapturingBurstRef.current) {
+          if (result.status === 'OK') {
             setDetectionState({
               detected: true,
               isCentered: result.isCentered,
-              message: result.qualityMessage || 'Face detected',
+              message: result.qualityMessage,
               descriptor: result.descriptor,
+            });
+          } else if (result.status === 'MULTIPLE_FACES') {
+            setDetectionState({
+              detected: false,
+              isCentered: false,
+              message: result.qualityMessage,
+              descriptor: null,
             });
           } else {
             setDetectionState({
               detected: false,
               isCentered: false,
-              message: 'No face detected. Please face the camera.',
+              message: result.qualityMessage || 'No face detected. Please face the camera.',
               descriptor: null,
             });
           }
         }
-      } catch (e) {
+      } catch {
         // Frame skipped
       }
 
-      animFrameRef.current = requestAnimationFrame(loop);
+      if (isComponentMounted.current && streamRef.current) {
+        scanTimerRef.current = window.setTimeout(loop, 140);
+      }
     };
 
-    animFrameRef.current = requestAnimationFrame(loop);
+    scanTimerRef.current = window.setTimeout(loop, 100);
   };
 
   const handleCaptureAndSave = async () => {
-    if (!detectionState.descriptor || !detectionState.isCentered) {
+    if (!videoRef.current || !detectionState.descriptor || !detectionState.isCentered) {
       showToast('Please align your face inside the guide before capturing.', 'info');
       return;
     }
 
     setIsSubmitting(true);
+    isCapturingBurstRef.current = true;
+    const targetSamples = 5;
+    const collectedSamples: number[][] = [];
+    if (isValidFaceDescriptor(detectionState.descriptor)) {
+      collectedSamples.push(detectionState.descriptor);
+    }
+
+    setCaptureProgress({ current: collectedSamples.length, total: targetSamples });
+    setDetectionState((prev) => ({
+      ...prev,
+      message: `Hold still — sampling ${collectedSamples.length}/${targetSamples}...`,
+    }));
+
     try {
-      const res = await enrollStaffFace(staff.id, detectionState.descriptor);
+      let attempts = 0;
+      const maxAttempts = 18;
+      while (collectedSamples.length < targetSamples && attempts < maxAttempts && isComponentMounted.current) {
+        attempts += 1;
+        await new Promise((r) => setTimeout(r, 110));
+        if (!videoRef.current || !streamRef.current || !isComponentMounted.current) break;
+
+        const sample = await detectFaceInVideo(videoRef.current);
+        if (sample.status === 'MULTIPLE_FACES') {
+          showToast('Multiple faces detected. Ensure only one employee is in frame.', 'error');
+          isCapturingBurstRef.current = false;
+          setCaptureProgress(null);
+          setIsSubmitting(false);
+          return;
+        }
+        if (sample.status === 'OK' && sample.isCentered && isValidFaceDescriptor(sample.descriptor)) {
+          collectedSamples.push(sample.descriptor);
+          if (isComponentMounted.current) {
+            setCaptureProgress({ current: collectedSamples.length, total: targetSamples });
+            setDetectionState((prev) => ({
+              ...prev,
+              message: `Hold still — sampling ${collectedSamples.length}/${targetSamples}...`,
+            }));
+          }
+        }
+      }
+
+      if (collectedSamples.length < 3) {
+        showToast('Could not capture enough steady aligned frames. Hold still in good lighting and try again.', 'error');
+        isCapturingBurstRef.current = false;
+        setCaptureProgress(null);
+        setIsSubmitting(false);
+        return;
+      }
+
+      const averagedDescriptor = averageFaceDescriptors(collectedSamples);
+      if (!isValidFaceDescriptor(averagedDescriptor)) {
+        throw new Error('Captured face template failed quality check. Please try again.');
+      }
+
+      const res = await enrollStaffFace(staff.id, averagedDescriptor);
       if (res.success) {
         setRegistrationSuccess(true);
         stopCamera();
@@ -207,8 +286,12 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       }
     } catch (err: any) {
       showToast(err.message || 'Failed to save face registration.', 'error');
+      isCapturingBurstRef.current = false;
     } finally {
-      setIsSubmitting(false);
+      if (isComponentMounted.current) {
+        setCaptureProgress(null);
+        setIsSubmitting(false);
+      }
     }
   };
 
@@ -341,7 +424,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   <div className="absolute inset-0 bg-slate-950/90 z-20 flex flex-col items-center justify-center text-white gap-2 p-4 text-center">
                     <Loader2 className="w-8 h-8 animate-spin text-emerald-400" />
                     <p className="text-xs font-medium text-slate-300">Loading facial neural models...</p>
-                    <p className="text-[10px] text-slate-500">Initializing TinyFaceDetector & 128D Embeddings</p>
+                    <p className="text-[10px] text-slate-500">Initializing SSD MobileNet, 68-Landmarks &amp; 128D Embeddings</p>
                   </div>
                 )}
 
@@ -420,7 +503,11 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     {isSubmitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Enrolling Face...</span>
+                        <span>
+                          {captureProgress
+                            ? `Capturing (${captureProgress.current}/${captureProgress.total})...`
+                            : 'Enrolling Face...'}
+                        </span>
                       </>
                     ) : (
                       <>

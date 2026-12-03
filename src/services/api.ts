@@ -364,10 +364,35 @@ export const api = {
     action: 'auto' | 'check-in' | 'check-out' = 'auto',
     overrideStatus: boolean = false
   ): Promise<FaceMarkResult> => {
-    return request<FaceMarkResult>('/attendance/face-mark', {
+    const token = getAuthToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    const response = await fetch(`${API_BASE}/attendance/face-mark`, {
       method: 'POST',
+      headers,
       body: JSON.stringify({ staffId, action, overrideStatus }),
     });
+
+    const data: FaceMarkResult = await response.json().catch(() => ({
+      success: false,
+      message: `HTTP Error ${response.status}`,
+    }));
+
+    // Preserve structured conflict (409) & debounce/mode notices (400) for UI handling
+    if (response.status === 409 || response.status === 400) {
+      return data;
+    }
+
+    if (!response.ok) {
+      throw new Error(data.message || `HTTP Error ${response.status}`);
+    }
+
+    return data;
   },
 
   // Loans & Advances

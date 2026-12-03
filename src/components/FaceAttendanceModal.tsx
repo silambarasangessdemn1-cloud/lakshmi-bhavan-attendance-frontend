@@ -159,7 +159,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   // Stop camera tracks cleanly
   const stopCamera = useCallback(() => {
     if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
+      window.clearTimeout(animFrameRef.current);
       animFrameRef.current = null;
     }
     if (resumeTimerRef.current) {
@@ -303,7 +303,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     };
   }, [isOpen, stopCamera]);
 
-  // Continuous scanning loop
+  // Continuous throttled scanning loop (~7-8 inferences/sec so video renders smoothly)
   const startScanningLoop = () => {
     const loop = async () => {
       if (
@@ -318,24 +318,33 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
       // If paused (e.g. during confirmation or result display)
       if (isPausedRef.current) {
-        animFrameRef.current = requestAnimationFrame(loop);
+        animFrameRef.current = window.setTimeout(loop, 180);
         return;
       }
 
       try {
         const detection = await detectFaceInVideo(videoRef.current);
 
-        if (!detection) {
+        if (detection.status === 'MULTIPLE_FACES') {
           matchHistoryRef.current = { staffId: '', count: 0 };
-          setDetectionFeedback('Scanning for face...');
-          animFrameRef.current = requestAnimationFrame(loop);
+          setDetectionFeedback(detection.qualityMessage);
+          animFrameRef.current = window.setTimeout(loop, 150);
+          return;
+        }
+
+        if (detection.status !== 'OK' || detection.descriptor.length !== 128) {
+          matchHistoryRef.current = { staffId: '', count: 0 };
+          setDetectionFeedback(
+            detection.status === 'LOW_QUALITY' ? detection.qualityMessage : 'Scanning for face...'
+          );
+          animFrameRef.current = window.setTimeout(loop, 140);
           return;
         }
 
         // Check if roster is loading
         if (isLoadingRosterRef.current) {
           setDetectionFeedback('Loading enrolled face templates...');
-          animFrameRef.current = requestAnimationFrame(loop);
+          animFrameRef.current = window.setTimeout(loop, 140);
           return;
         }
 
@@ -344,7 +353,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         // Check if roster has any templates
         if (currentRoster.length === 0) {
           setDetectionFeedback('No enrolled faces in selected branch');
-          animFrameRef.current = requestAnimationFrame(loop);
+          animFrameRef.current = window.setTimeout(loop, 180);
           return;
         }
 
@@ -362,6 +371,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           lastLogTimeRef.current = now;
           console.log('[FaceScan Diagnostics]', {
             webcamDetection: true,
+            score: Number(detection.score.toFixed(3)),
             descriptorLength: detection.descriptor.length,
             templatesCount: currentRoster.length,
             availableStaffIds: currentRoster.map((s) => s.id),
@@ -376,10 +386,10 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         if (evaluation.candidate) {
           const match = evaluation.candidate;
 
-          // Consecutive match tracking for stability:
-          // If distance < 0.52 (high confidence), accept immediately.
-          // If distance is between 0.52 and threshold (0.58), require 2 consecutive matching frames.
-          const isHighConfidence = match.distance < 0.52;
+          // Stability rule:
+          // - Ultra-high confidence (< 0.44): accept immediately
+          // - Normal match (0.44 to threshold): require 2 consecutive matching frames
+          const isHighConfidence = match.distance < 0.44;
 
           if (matchHistoryRef.current.staffId === match.staffId) {
             matchHistoryRef.current.count += 1;
@@ -405,26 +415,31 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             void submitFaceAttendanceRef.current(match, false);
           }
         } else {
-          // If best match distance was close but exceeded threshold, provide transparent feedback
-          if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.75) {
-            setDetectionFeedback(`Face detected (Closest: ${evaluation.bestStaffName || evaluation.bestStaffId}, dist: ${evaluation.bestDistance.toFixed(2)} vs max: ${currentThreshold})`);
+          // Provide clear live feedback
+          if (evaluation.rejectionReason === 'AMBIGUOUS_MATCH') {
+            setDetectionFeedback('Ambiguous match — look straight at camera in even lighting');
+          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.72) {
+            setDetectionFeedback(
+              `Face detected (Closest: ${evaluation.bestStaffName || evaluation.bestStaffId}, dist: ${evaluation.bestDistance.toFixed(2)} vs max: ${currentThreshold})`
+            );
           } else {
-            setDetectionFeedback('Face detected but not recognized in this branch roster');
+            setDetectionFeedback('Face detected — not recognized in this branch');
           }
 
-          // Gentle decay instead of immediate zeroing on momentary frame jitter
           if (matchHistoryRef.current.count > 0) {
             matchHistoryRef.current.count -= 1;
           }
         }
-      } catch (err) {
+      } catch {
         // Skip frame on transient read error
       }
 
-      animFrameRef.current = requestAnimationFrame(loop);
+      if (isComponentMounted.current && streamRef.current) {
+        animFrameRef.current = window.setTimeout(loop, 120);
+      }
     };
 
-    animFrameRef.current = requestAnimationFrame(loop);
+    animFrameRef.current = window.setTimeout(loop, 100);
   };
 
   // Submit attendance to backend (auto-triggered on face match, or manually on conflict override)
@@ -659,8 +674,8 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
               onChange={(e) => setThreshold(Number(e.target.value))}
               className="bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-xs text-slate-700 font-mono shadow-2xs focus:outline-hidden cursor-pointer"
             >
-              <option value={0.52}>Strict (0.52)</option>
-              <option value={0.58}>Balanced (0.58 - Recommended)</option>
+              <option value={0.48}>Strict (0.48)</option>
+              <option value={0.56}>Balanced (0.56 - Recommended)</option>
               <option value={0.62}>Lenient (0.62)</option>
             </select>
           </div>
@@ -771,7 +786,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
               <div className="absolute inset-0 bg-slate-950/95 z-20 flex flex-col items-center justify-center text-white gap-2 p-4 text-center">
                 <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
                 <p className="text-xs font-semibold text-slate-200">Loading face recognition neural network...</p>
-                <p className="text-[10px] text-slate-500">TinyFaceDetector &amp; 128D Embeddings from /models</p>
+                <p className="text-[10px] text-slate-500">SSD MobileNet, 68-Landmarks &amp; 128D Embeddings from /models</p>
               </div>
             )}
 
