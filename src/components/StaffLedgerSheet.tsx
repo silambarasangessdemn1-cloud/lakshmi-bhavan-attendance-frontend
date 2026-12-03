@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Calendar,
   Clock,
@@ -40,12 +40,26 @@ interface StaffLedgerSheetProps {
   loanAdvanceCard?: React.ReactNode;
 }
 
+interface PendingMonthSummary {
+  month: string;
+  daysPresent: number;
+  halfDays: number;
+  effectiveDays: number;
+  otHours: number;
+  otEarnings: number;
+  gross: number;
+  advance: number;
+  loanDeduct: number;
+  net: number;
+}
+
 export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
   staff,
   month,
   loanAdvanceCard,
 }) => {
   const {
+    attendance,
     getAttendanceForStaffAndMonth,
     getStaffLoanAdvanceEntries,
     getStaffLoanBalance,
@@ -82,7 +96,9 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
   const activeLoanBal = getStaffLoanBalance(staff.id);
 
   // Settlement Form State
-  const existingPayment = payments.find((p) => p.staffId === staff.id && p.month === month);
+  const existingPayment = payments.find(
+    (p) => p.staffId === staff.id && p.month === month && p.status !== 'Pending'
+  );
 
   const payroll = calculateStaffPayroll(staff.id, month);
   const grossSalary = payroll ? payroll.gross : 0;
@@ -99,39 +115,126 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
 
   const priorLoanBal = existingPayment ? activeLoanBal : activeLoanBal + directLoanRepayMonth;
   const remainingLoanAfterDeduct = Math.max(0, priorLoanBal - currentLoanDeduction);
-  const [isEditing, setIsEditing] = useState(false);
-  const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>(
-    existingPayment?.paymentMethod || 'Cash'
-  );
-  const [splitCash, setSplitCash] = useState<number>(existingPayment?.splitCash || 0);
-  const [splitUpi, setSplitUpi] = useState<number>(existingPayment?.splitUpi || 0);
-  const [paymentDate, setPaymentDate] = useState<string>(
-    existingPayment?.date || getTodayDateString()
-  );
-  const [paymentNotes, setPaymentNotes] = useState<string>(
-    existingPayment?.notes || ''
-  );
-  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  useEffect(() => {
-    if (existingPayment) {
-      setSelectedMethod(existingPayment.paymentMethod || 'Cash');
-      setSplitCash(existingPayment.splitCash || 0);
-      setSplitUpi(existingPayment.splitUpi || 0);
-      setPaymentDate(existingPayment.date || getTodayDateString());
-      setPaymentNotes(existingPayment.notes || '');
-      setIsEditing(false);
-    } else {
-      setSelectedMethod('Cash');
-      setSplitCash(0);
-      setSplitUpi(0);
-      setPaymentDate(getTodayDateString());
-      setPaymentNotes('');
-      setIsEditing(false);
+  // Detect all past unpaid months (< currently viewed month) for this staff member
+  const allStaffLoanEntries = getStaffLoanAdvanceEntries(staff.id);
+  const pendingPastMonths: PendingMonthSummary[] = useMemo(() => {
+    const candidateMonths = new Set<string>();
+    attendance.forEach((a) => {
+      if (a.staffId === staff.id && a.date && a.date.length >= 7) {
+        const m = a.date.slice(0, 7);
+        if (m < month) candidateMonths.add(m);
+      }
+    });
+    allStaffLoanEntries.forEach((e) => {
+      const m = e.month || (e.date ? e.date.slice(0, 7) : '');
+      if (m && m < month) candidateMonths.add(m);
+    });
+    payments.forEach((p) => {
+      if (p.staffId === staff.id && p.status === 'Pending' && p.month < month) {
+        candidateMonths.add(p.month);
+      }
+    });
+
+    const unpaidSorted = Array.from(candidateMonths)
+      .filter((m) => /^\d{4}-\d{2}$/.test(m))
+      .filter((m) => !payments.some((p) => p.staffId === staff.id && p.month === m && p.status !== 'Pending'))
+      .sort((a, b) => a.localeCompare(b));
+
+    if (unpaidSorted.length === 0) return [];
+
+    const directRepayInUnpaidPast = unpaidSorted.reduce((acc, m) => {
+      const mRepay = allStaffLoanEntries
+        .filter((l) => l.type === 'loan_repay' && (l.month === m || l.date?.startsWith(m)))
+        .reduce((s, l) => s + (Number(l.amount) || 0), 0);
+      return acc + mRepay;
+    }, 0);
+
+    let remainingLoanPool = activeLoanBal + directRepayInUnpaidPast;
+    const otRate = Number(staff.otRate) || 0;
+    const dailyWage = Number(staff.wage) || 0;
+    const results: PendingMonthSummary[] = [];
+
+    for (const m of unpaidSorted) {
+      const recs = attendance.filter((a) => a.staffId === staff.id && a.date.startsWith(m));
+      let dPresent = 0;
+      let dHalf = 0;
+      let mOtHours = 0;
+      recs.forEach((r) => {
+        if (r.status === 'present') dPresent += 1;
+        else if (r.status === 'half') dHalf += 1;
+        mOtHours += Number(r.ot) || 0;
+      });
+
+      const effectiveDays = dPresent + dHalf * 0.5;
+      const wageEarnings = effectiveDays * dailyWage;
+      const otEarnings = mOtHours * otRate;
+      const gross = wageEarnings + otEarnings;
+
+      if (gross <= 0) continue;
+
+      const advIssued = allStaffLoanEntries
+        .filter((l) => l.type === 'advance' && l.month === m)
+        .reduce((s, l) => s + (Number(l.amount) || 0), 0);
+      const advRepaid = allStaffLoanEntries
+        .filter((l) => l.type === 'advance_repay' && l.month === m)
+        .reduce((s, l) => s + (Number(l.amount) || 0), 0);
+      const advance = Math.max(0, advIssued - advRepaid);
+
+      const directLoanRepay = allStaffLoanEntries
+        .filter((l) => l.type === 'loan_repay' && (l.month === m || l.date?.startsWith(m)))
+        .reduce((s, l) => s + (Number(l.amount) || 0), 0);
+
+      const availableEarnings = Math.max(0, gross - advance);
+      let loanDeduct = 0;
+
+      if (remainingLoanPool > 0) {
+        let targetDeduct = directLoanRepay;
+        if (staff.autoLoanDeduct !== false) {
+          const targetEmi =
+            staff.monthlyLoanDeduction && staff.monthlyLoanDeduction > 0
+              ? staff.monthlyLoanDeduction
+              : remainingLoanPool;
+          targetDeduct = Math.max(directLoanRepay, Math.min(targetEmi, remainingLoanPool));
+        }
+        loanDeduct = Math.min(targetDeduct, remainingLoanPool, availableEarnings);
+      }
+
+      const net = Math.max(0, gross - advance - loanDeduct);
+      if (net > 0) {
+        remainingLoanPool = Math.max(0, remainingLoanPool - loanDeduct);
+        results.push({
+          month: m,
+          daysPresent: dPresent,
+          halfDays: dHalf,
+          effectiveDays,
+          otHours: mOtHours,
+          otEarnings,
+          gross,
+          advance,
+          loanDeduct,
+          net,
+        });
+      }
     }
-  }, [existingPayment?.id, existingPayment?.date, existingPayment?.paymentMethod, month]);
 
-  // Compute attendance summary counts for the month
+    return results;
+  }, [
+    attendance,
+    allStaffLoanEntries,
+    payments,
+    staff.id,
+    staff.wage,
+    staff.otRate,
+    staff.autoLoanDeduct,
+    staff.monthlyLoanDeduction,
+    activeLoanBal,
+    month,
+  ]);
+
+  const totalPastPendingAmount = pendingPastMonths.reduce((sum, item) => sum + item.net, 0);
+
+  // Compute attendance summary counts for the viewed month
   let presentDays = 0;
   let halfDays = 0;
   let absentDays = 0;
@@ -147,6 +250,155 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
   });
 
   const effectiveWorkDays = presentDays + halfDays * 0.5;
+
+  const [isEditing, setIsEditing] = useState(false);
+  const [settlementTarget, setSettlementTarget] = useState<string>(month);
+  const settlementFormRef = useRef<HTMLDivElement | null>(null);
+  const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>(
+    existingPayment?.paymentMethod || 'Cash'
+  );
+  const [splitCash, setSplitCash] = useState<number>(existingPayment?.splitCash || 0);
+  const [splitUpi, setSplitUpi] = useState<number>(existingPayment?.splitUpi || 0);
+  const [paymentDate, setPaymentDate] = useState<string>(
+    existingPayment?.date || getTodayDateString()
+  );
+  const [paymentNotes, setPaymentNotes] = useState<string>(
+    existingPayment?.notes || ''
+  );
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Resolve the active settlement target safely across month changes or cleared pending months
+  const resolvedTarget = useMemo(() => {
+    if (isEditing && existingPayment) return month;
+    if (settlementTarget === 'all_past' && pendingPastMonths.length > 0) return 'all_past';
+    if (
+      settlementTarget === 'all_pending' &&
+      pendingPastMonths.length > 0 &&
+      !existingPayment &&
+      netPayablePending > 0
+    ) {
+      return 'all_pending';
+    }
+    if (pendingPastMonths.some((p) => p.month === settlementTarget)) {
+      return settlementTarget;
+    }
+    if (!existingPayment && (netPayablePending > 0 || pendingPastMonths.length === 0)) {
+      return month;
+    }
+    if (pendingPastMonths.length > 0) {
+      return pendingPastMonths[0].month;
+    }
+    return month;
+  }, [
+    isEditing,
+    existingPayment,
+    settlementTarget,
+    pendingPastMonths,
+    netPayablePending,
+    month,
+  ]);
+
+  const currentMonthSummary: PendingMonthSummary = {
+    month,
+    daysPresent: presentDays,
+    halfDays,
+    effectiveDays: payroll ? payroll.effectiveDays : effectiveWorkDays,
+    otHours: payroll ? payroll.otHours : totalOtHours,
+    otEarnings: payroll ? payroll.otEarnings : totalOtHours * (Number(staff.otRate) || 0),
+    gross: grossSalary,
+    advance: totalAdvances,
+    loanDeduct: currentLoanDeduction,
+    net: settlementNetAmount,
+  };
+
+  // Build list of monthly settlements that will be submitted for the active target
+  const targetItemsToPay: PendingMonthSummary[] = useMemo(() => {
+    if (resolvedTarget === 'all_past') {
+      return pendingPastMonths;
+    }
+    if (resolvedTarget === 'all_pending') {
+      // Prevent combined loan deduction across past + current months from exceeding remaining loan pool
+      const totalPastLoan = pendingPastMonths.reduce((s, p) => s + p.loanDeduct, 0);
+      const directRepayPast = pendingPastMonths.reduce((acc, p) => {
+        const r = allStaffLoanEntries
+          .filter((l) => l.type === 'loan_repay' && (l.month === p.month || l.date?.startsWith(p.month)))
+          .reduce((s, l) => s + (Number(l.amount) || 0), 0);
+        return acc + r;
+      }, 0);
+      const netExtraLoanFromPast = Math.max(0, totalPastLoan - directRepayPast);
+      const remainingLoanForCurrent = Math.max(0, priorLoanBal - netExtraLoanFromPast);
+      const cappedCurrentLoan = Math.min(currentMonthSummary.loanDeduct, remainingLoanForCurrent);
+      const adjustedCurrentNet = Math.max(
+        0,
+        currentMonthSummary.gross - currentMonthSummary.advance - cappedCurrentLoan
+      );
+      return [
+        ...pendingPastMonths,
+        {
+          ...currentMonthSummary,
+          loanDeduct: cappedCurrentLoan,
+          net: adjustedCurrentNet,
+        },
+      ];
+    }
+    const pastMatch = pendingPastMonths.find((p) => p.month === resolvedTarget);
+    if (pastMatch) return [pastMatch];
+    return [currentMonthSummary];
+  }, [
+    resolvedTarget,
+    pendingPastMonths,
+    allStaffLoanEntries,
+    priorLoanBal,
+    currentMonthSummary.month,
+    currentMonthSummary.daysPresent,
+    currentMonthSummary.halfDays,
+    currentMonthSummary.effectiveDays,
+    currentMonthSummary.otHours,
+    currentMonthSummary.otEarnings,
+    currentMonthSummary.gross,
+    currentMonthSummary.advance,
+    currentMonthSummary.loanDeduct,
+    currentMonthSummary.net,
+  ]);
+
+  const activeSettlementNet = targetItemsToPay.reduce((sum, item) => sum + item.net, 0);
+  const showSettlementForm =
+    !existingPayment || isEditing || pendingPastMonths.length > 0;
+
+  useEffect(() => {
+    setSettlementTarget(month);
+    setIsEditing(false);
+  }, [staff.id, month]);
+
+  useEffect(() => {
+    if (isEditing && existingPayment) {
+      setSelectedMethod(existingPayment.paymentMethod || 'Cash');
+      setSplitCash(existingPayment.splitCash || 0);
+      setSplitUpi(existingPayment.splitUpi || 0);
+      setPaymentDate(existingPayment.date || getTodayDateString());
+      setPaymentNotes(existingPayment.notes || '');
+    } else if (!existingPayment && resolvedTarget === month) {
+      setSelectedMethod('Cash');
+      setSplitCash(0);
+      setSplitUpi(0);
+      setPaymentDate(getTodayDateString());
+      setPaymentNotes('');
+    }
+  }, [existingPayment?.id, existingPayment?.date, existingPayment?.paymentMethod, isEditing, month]);
+
+  // Keep split breakdown aligned whenever the active settlement target or amount changes
+  useEffect(() => {
+    if (isEditing && existingPayment) return;
+    setPaymentNotes('');
+    if (selectedMethod === 'Split') {
+      const halfCash = Math.round(activeSettlementNet / 2);
+      setSplitCash(halfCash);
+      setSplitUpi(Math.max(0, activeSettlementNet - halfCash));
+    } else {
+      setSplitCash(0);
+      setSplitUpi(0);
+    }
+  }, [resolvedTarget, activeSettlementNet, isEditing, existingPayment?.id]);
 
   return (
     <div className="bg-white text-slate-800 rounded-2xl border border-slate-200/80 shadow-xs p-5 sm:p-7 space-y-6 max-w-5xl mx-auto font-sans">
@@ -336,6 +588,12 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                 'Gross − Advances = Net'
               )}
             </p>
+            {totalPastPendingAmount > 0 && (
+              <p className="text-[10px] text-amber-300 font-bold mt-1">
+                + {formatCurrency(totalPastPendingAmount)} past pending ({pendingPastMonths.length}{' '}
+                {pendingPastMonths.length === 1 ? 'mo' : 'mos'})
+              </p>
+            )}
           </div>
         </div>
       </div>
@@ -595,6 +853,13 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                 Paid: {formatCurrency(existingPayment.net)}
               </span>
             )}
+            {totalPastPendingAmount > 0 && (
+              <span className="text-[11px] text-amber-300 font-bold block mt-1">
+                + {formatCurrency(totalPastPendingAmount)} Past Arrears ({pendingPastMonths.length}{' '}
+                {pendingPastMonths.length === 1 ? 'month' : 'months'}) · Total Due:{' '}
+                {formatCurrency(netPayablePending + totalPastPendingAmount)}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -607,425 +872,700 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
       {/* ─────────────────────────────────────────────────────────────
           6. PROFESSIONAL SALARY DISBURSEMENT & SETTLEMENT ACTION CARD
       ───────────────────────────────────────────────────────────── */}
-      {existingPayment && !isEditing ? (
-        /* Verified Paid Receipt Card */
-        <div className="p-5 sm:p-6 rounded-2xl bg-white border border-emerald-200/90 shadow-xs">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="flex items-start sm:items-center gap-3.5">
-              <div className="p-2.5 rounded-xl bg-emerald-100 text-emerald-800 shrink-0">
-                <CheckCircle2 className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-sm font-bold text-slate-900">
-                    Salary Settled &amp; Disbursed
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-2xs">
-                    Paid
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 inline-flex items-center gap-1 shadow-2xs">
-                    {existingPayment.paymentMethod === 'UPI' && <QrCode className="w-3 h-3 text-violet-600" />}
-                    {existingPayment.paymentMethod === 'Cash' && <Banknote className="w-3 h-3 text-emerald-600" />}
-                    {existingPayment.paymentMethod === 'Bank Transfer' && <Landmark className="w-3 h-3 text-blue-600" />}
-                    {existingPayment.paymentMethod === 'Split' && <Split className="w-3 h-3 text-amber-600" />}
-                    <span>{existingPayment.paymentMethod}</span>
-                  </span>
-                  {existingPayment.paymentMethod === 'Split' && (existingPayment.splitCash || existingPayment.splitUpi) && (
-                    <span className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
-                      Cash: {formatCurrency(existingPayment.splitCash || 0)} · UPI: {formatCurrency(existingPayment.splitUpi || 0)}
+      <div className="space-y-4">
+        {/* Verified Paid Receipt Card for currently selected month */}
+        {existingPayment && !isEditing && (
+          <div className="p-5 sm:p-6 rounded-2xl bg-white border border-emerald-200/90 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center gap-3.5">
+                <div className="p-2.5 rounded-xl bg-emerald-100 text-emerald-800 shrink-0">
+                  <CheckCircle2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-bold text-slate-900">
+                      Salary Settled &amp; Disbursed ({formatMonthName(month)})
                     </span>
-                  )}
-                </div>
-                <div className="text-xs text-slate-500 mt-1.5 flex items-center gap-3 flex-wrap font-medium">
-                  <span>
-                    Disbursed on: <strong className="text-slate-800">{formatDatePretty(existingPayment.date)}</strong>
-                  </span>
-                  <span>•</span>
-                  <span>
-                    Amount: <strong className="font-mono text-emerald-700 text-sm font-bold">{formatCurrency(existingPayment.net)}</strong>
-                  </span>
-                  {existingPayment.notes && (
-                    <>
-                      <span>•</span>
-                      <span className="italic text-slate-600">"{existingPayment.notes}"</span>
-                    </>
-                  )}
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-emerald-100 text-emerald-900 border border-emerald-300 shadow-2xs">
+                      Paid
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200 inline-flex items-center gap-1 shadow-2xs">
+                      {existingPayment.paymentMethod === 'UPI' && <QrCode className="w-3 h-3 text-violet-600" />}
+                      {existingPayment.paymentMethod === 'Cash' && <Banknote className="w-3 h-3 text-emerald-600" />}
+                      {existingPayment.paymentMethod === 'Bank Transfer' && <Landmark className="w-3 h-3 text-blue-600" />}
+                      {existingPayment.paymentMethod === 'Split' && <Split className="w-3 h-3 text-amber-600" />}
+                      <span>{existingPayment.paymentMethod}</span>
+                    </span>
+                    {existingPayment.paymentMethod === 'Split' && (existingPayment.splitCash || existingPayment.splitUpi) && (
+                      <span className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded-md border border-slate-200">
+                        Cash: {formatCurrency(existingPayment.splitCash || 0)} · UPI: {formatCurrency(existingPayment.splitUpi || 0)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-1.5 flex items-center gap-3 flex-wrap font-medium">
+                    <span>
+                      Disbursed on: <strong className="text-slate-800">{formatDatePretty(existingPayment.date)}</strong>
+                    </span>
+                    <span>•</span>
+                    <span>
+                      Amount: <strong className="font-mono text-emerald-700 text-sm font-bold">{formatCurrency(existingPayment.net)}</strong>
+                    </span>
+                    {existingPayment.notes && (
+                      <>
+                        <span>•</span>
+                        <span className="italic text-slate-600">"{existingPayment.notes}"</span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsEditing(true)}
-                className="px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-[0.98]"
-              >
-                <Pencil className="w-3.5 h-3.5" />
-                <span>Edit</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const confirmed = window.confirm(
-                    `Undo salary payment of ${formatCurrency(existingPayment.net)} for ${staff.name} (${formatMonthName(month)})?\nThis will mark the salary as unpaid and restore any pending balance.`
-                  );
-                  if (confirmed) {
-                    await deletePayment(existingPayment.id);
-                    showToast(`Salary payment undone. Marked as unpaid.`, 'info', 'Payment Undone');
-                  }
-                }}
-                className="px-3.5 py-1.5 text-xs font-bold text-amber-800 hover:text-amber-950 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-[0.98]"
-                title="Undo salary payment and mark as unpaid"
-              >
-                <Undo2 className="w-3.5 h-3.5 text-amber-700" />
-                <span>Undo Paid</span>
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const confirmed = window.confirm(
-                    `Remove salary payment of ${formatCurrency(existingPayment.net)} for ${staff.name} (${formatMonthName(month)})?\nThis will mark the salary as unpaid.`
-                  );
-                  if (confirmed) {
-                    await deletePayment(existingPayment.id);
-                    showToast(`Settlement record removed. Salary marked unpaid.`, 'info');
-                  }
-                }}
-                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all cursor-pointer"
-                title="Delete payment record"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 self-end sm:self-center shrink-0 no-print">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSettlementTarget(month);
+                    setIsEditing(true);
+                  }}
+                  className="px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-xl transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-[0.98]"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const confirmed = window.confirm(
+                      `Undo salary payment of ${formatCurrency(existingPayment.net)} for ${staff.name} (${formatMonthName(month)})?\nThis will mark the salary as unpaid and restore any pending balance.`
+                    );
+                    if (confirmed) {
+                      await deletePayment(existingPayment.id);
+                      showToast(`Salary payment undone. Marked as unpaid.`, 'info', 'Payment Undone');
+                    }
+                  }}
+                  className="px-3.5 py-1.5 text-xs font-bold text-amber-800 hover:text-amber-950 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl transition-all inline-flex items-center gap-1.5 cursor-pointer shadow-2xs active:scale-[0.98]"
+                  title="Undo salary payment and mark as unpaid"
+                >
+                  <Undo2 className="w-3.5 h-3.5 text-amber-700" />
+                  <span>Undo Paid</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const confirmed = window.confirm(
+                      `Remove salary payment of ${formatCurrency(existingPayment.net)} for ${staff.name} (${formatMonthName(month)})?\nThis will mark the salary as unpaid.`
+                    );
+                    if (confirmed) {
+                      await deletePayment(existingPayment.id);
+                      showToast(`Settlement record removed. Salary marked unpaid.`, 'info');
+                    }
+                  }}
+                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-xl transition-all cursor-pointer"
+                  title="Delete payment record"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      ) : (
-        /* Settlement Input Form Card */
-        <div className="p-5 sm:p-6 rounded-2xl bg-white border border-slate-200/90 shadow-xs space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-                <Receipt className="w-4 h-4" />
+        )}
+
+        {/* Past Months Pending Salary Dues List */}
+        {pendingPastMonths.length > 0 && (
+          <div className="p-5 sm:p-6 rounded-2xl bg-gradient-to-br from-amber-50/90 via-rose-50/40 to-white border border-amber-300/80 shadow-xs space-y-3.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-200/80 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-amber-100 text-amber-800 border border-amber-300/80 shrink-0">
+                  <AlertCircle className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-amber-950">
+                      Pending Past Month Salaries
+                    </h4>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-rose-100 text-rose-800 border border-rose-200">
+                      {pendingPastMonths.length} {pendingPastMonths.length === 1 ? 'Month' : 'Months'} Pending
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-900/80 font-medium mt-0.5">
+                    Unpaid salary balances from earlier months. Select a month or pay all pending dues below to clear them.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-900">
-                  {existingPayment ? 'Update Salary Settlement' : 'Salary Settlement & Payout'}
-                </h4>
-                <p className="text-[11px] text-slate-500 font-medium">
-                  Record official disbursement of {formatCurrency(settlementNetAmount)} to {staff.name} for {formatMonthName(month)}
-                </p>
+
+              <div className="flex items-center gap-3 self-end sm:self-center shrink-0">
+                <div className="text-right">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-800 block">
+                    Total Past Pending
+                  </span>
+                  <span className="text-base font-black font-mono text-rose-700">
+                    {formatCurrency(totalPastPendingAmount)}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditing(false);
+                    setSettlementTarget('all_past');
+                    settlementFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  }}
+                  className={`no-print px-3.5 py-2 text-xs font-extrabold rounded-xl transition-all cursor-pointer shadow-xs inline-flex items-center gap-1.5 ${
+                    resolvedTarget === 'all_past'
+                      ? 'bg-slate-900 text-white ring-2 ring-amber-400'
+                      : 'bg-amber-600 hover:bg-amber-700 text-white'
+                  }`}
+                >
+                  <Wallet className="w-3.5 h-3.5" />
+                  <span>
+                    {pendingPastMonths.length > 1 ? 'Pay All Past Pending' : 'Pay Pending'}
+                  </span>
+                </button>
               </div>
             </div>
 
-            {existingPayment && (
-              <button
-                type="button"
-                onClick={() => setIsEditing(false)}
-                className="text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
-              >
-                Cancel
-              </button>
-            )}
-          </div>
+            <div className="divide-y divide-amber-200/60 border border-amber-200/80 rounded-xl overflow-hidden bg-white">
+              {pendingPastMonths.map((item) => {
+                const isSelected = resolvedTarget === item.month || resolvedTarget === 'all_past' || resolvedTarget === 'all_pending';
+                const isDirectlySelected = resolvedTarget === item.month;
+                return (
+                  <div
+                    key={item.month}
+                    className={`p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                      isDirectlySelected
+                        ? 'bg-emerald-50/70'
+                        : isSelected
+                        ? 'bg-amber-50/50'
+                        : 'hover:bg-slate-50/80'
+                    }`}
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-bold text-xs text-slate-900">
+                          {formatMonthName(item.month)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase bg-amber-100 text-amber-900 border border-amber-300">
+                          Pending Payout
+                        </span>
+                        {isDirectlySelected && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            Selected Below
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-600 font-medium flex items-center gap-2 flex-wrap">
+                        <span className="font-mono font-semibold text-slate-800">
+                          {item.effectiveDays} Days
+                        </span>
+                        {item.otHours > 0 && (
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-purple-700 font-semibold">OT +{item.otHours}h</span>
+                          </>
+                        )}
+                        <span className="text-slate-300">·</span>
+                        <span>
+                          Gross: <strong className="font-mono text-emerald-700">{formatCurrency(item.gross)}</strong>
+                        </span>
+                        {item.advance > 0 && (
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span>
+                              Adv: <strong className="font-mono text-rose-600">-{formatCurrency(item.advance)}</strong>
+                            </span>
+                          </>
+                        )}
+                        {item.loanDeduct > 0 && (
+                          <>
+                            <span className="text-slate-300">·</span>
+                            <span>
+                              Loan: <strong className="font-mono text-amber-700">-{formatCurrency(item.loanDeduct)}</strong>
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
 
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setIsSubmitting(true);
-              try {
-                if (selectedMethod === 'Split' && (splitCash + splitUpi !== settlementNetAmount)) {
-                  showToast(
-                    `Split total (₹${splitCash + splitUpi}) must match net total (₹${settlementNetAmount}).`,
-                    'error',
-                    'Invalid Split Amount'
-                  );
-                  setIsSubmitting(false);
-                  return;
-                }
-
-                const defaultNotes =
-                  selectedMethod === 'Split'
-                    ? `Split settlement: Cash ₹${splitCash} + UPI ₹${splitUpi}`
-                    : `${selectedMethod} salary settlement for ${formatMonthName(month)}`;
-
-                await recordPayment({
-                  date: paymentDate,
-                  month: month,
-                  staffId: staff.id,
-                  staffName: staff.name,
-                  dailyWage: staff.wage,
-                  daysPresent: payroll ? payroll.effectiveDays : presentDays + halfDays * 0.5,
-                  otHours: payroll ? payroll.otHours : totalOtHours,
-                  otRate: staff.otRate,
-                  otEarnings: payroll ? payroll.otEarnings : totalOtHours * staff.otRate,
-                  gross: grossSalary,
-                  advance: totalAdvances,
-                  loanDeduct: currentLoanDeduction,
-                  net: settlementNetAmount,
-                  status: 'Paid',
-                  paymentMethod: selectedMethod,
-                  splitCash: selectedMethod === 'Split' ? splitCash : 0,
-                  splitUpi: selectedMethod === 'Split' ? splitUpi : 0,
-                  notes: paymentNotes.trim() || defaultNotes,
-                });
-
-                showToast(
-                  `Salary of ${formatCurrency(settlementNetAmount)} settled via ${selectedMethod} for ${staff.name}`,
-                  'success',
-                  'Salary Settled'
+                    <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
+                      <span className="font-mono font-black text-sm text-rose-700">
+                        {formatCurrency(item.net)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsEditing(false);
+                          setSettlementTarget(item.month);
+                          settlementFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                        }}
+                        className={`no-print px-3 py-1.5 text-xs font-bold rounded-lg transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+                          isDirectlySelected
+                            ? 'bg-emerald-600 text-white shadow-2xs'
+                            : 'bg-slate-900 hover:bg-emerald-600 text-white shadow-2xs'
+                        }`}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>{isDirectlySelected ? 'Ready to Pay' : `Pay ${formatMonthName(item.month).split(' ')[0]}`}</span>
+                      </button>
+                    </div>
+                  </div>
                 );
-                setIsEditing(false);
-              } catch (err: any) {
-                showToast(err.message || 'Failed to record settlement', 'error');
-              } finally {
-                setIsSubmitting(false);
-              }
-            }}
-            className="space-y-4"
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Settlement Input Form Card */}
+        {showSettlementForm && (
+          <div
+            ref={settlementFormRef}
+            className="p-5 sm:p-6 rounded-2xl bg-white border border-slate-200/90 shadow-xs space-y-4 no-print"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {/* Payment Method Selector (UPI / Cash / Bank Transfer) */}
-              <div className="sm:col-span-2 lg:col-span-1">
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  Payment Method <span className="text-rose-500">*</span>
-                </label>
-                <div className="grid grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMethod('UPI')}
-                    className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
-                      selectedMethod === 'UPI'
-                        ? 'bg-white text-indigo-950 shadow-xs border border-indigo-200/80 font-bold'
-                        : 'text-slate-600 hover:text-slate-900 font-medium'
-                    }`}
-                  >
-                    <QrCode className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    <span>UPI</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMethod('Cash')}
-                    className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
-                      selectedMethod === 'Cash'
-                        ? 'bg-white text-emerald-950 shadow-xs border border-emerald-200/80 font-bold'
-                        : 'text-slate-600 hover:text-slate-900 font-medium'
-                    }`}
-                  >
-                    <Banknote className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>Cash</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setSelectedMethod('Bank Transfer')}
-                    className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
-                      selectedMethod === 'Bank Transfer'
-                        ? 'bg-white text-blue-950 shadow-xs border border-blue-200/80 font-bold'
-                        : 'text-slate-600 hover:text-slate-900 font-medium'
-                    }`}
-                  >
-                    <Landmark className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <span>Bank</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelectedMethod('Split');
-                      if (splitCash === 0 && splitUpi === 0) {
-                        const halfCash = Math.round(settlementNetAmount / 2);
-                        setSplitCash(halfCash);
-                        setSplitUpi(settlementNetAmount - halfCash);
-                      }
-                    }}
-                    className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
-                      selectedMethod === 'Split'
-                        ? 'bg-white text-amber-950 shadow-xs border border-amber-300 font-bold'
-                        : 'text-slate-600 hover:text-slate-900 font-medium'
-                    }`}
-                    title="Split payment into Cash and UPI"
-                  >
-                    <Split className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>Split</span>
-                  </button>
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3 gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200/70">
+                  <Receipt className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-900">
+                    {isEditing && existingPayment
+                      ? `Update Salary Settlement (${formatMonthName(month)})`
+                      : resolvedTarget === 'all_past'
+                      ? `Salary Settlement & Payout — All ${pendingPastMonths.length} Past Pending Months`
+                      : resolvedTarget === 'all_pending'
+                      ? `Salary Settlement & Payout — All Pending (${pendingPastMonths.length + 1} Months)`
+                      : `Salary Settlement & Payout — ${formatMonthName(resolvedTarget)}`}
+                  </h4>
+                  <p className="text-[11px] text-slate-500 font-medium">
+                    Record official disbursement of{' '}
+                    <strong className="text-slate-900 font-mono">{formatCurrency(activeSettlementNet)}</strong>{' '}
+                    to {staff.name}
+                    {resolvedTarget === 'all_past'
+                      ? ` (${pendingPastMonths.map((p) => formatMonthName(p.month).split(' ')[0]).join(', ')})`
+                      : resolvedTarget === 'all_pending'
+                      ? ` (${pendingPastMonths.map((p) => formatMonthName(p.month).split(' ')[0]).join(', ')} & ${formatMonthName(month).split(' ')[0]})`
+                      : ` for ${formatMonthName(resolvedTarget)}`}
+                  </p>
                 </div>
               </div>
 
-              {/* Payment Date */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  Settlement Date <span className="text-rose-500">*</span>
-                </label>
-                <div className="relative">
-                  <Calendar className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              {isEditing && existingPayment && (
+                <button
+                  type="button"
+                  onClick={() => setIsEditing(false)}
+                  className="text-xs font-bold text-slate-500 hover:text-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            {/* Target Month Selector Tabs (shown when there are pending past months and not editing an existing receipt) */}
+            {!isEditing && pendingPastMonths.length > 0 && (
+              <div className="p-3 bg-slate-50/90 border border-slate-200/80 rounded-xl space-y-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 block">
+                  Select Month(s) to Settle
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {pendingPastMonths.map((item) => (
+                    <button
+                      key={item.month}
+                      type="button"
+                      onClick={() => setSettlementTarget(item.month)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+                        resolvedTarget === item.month
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                          : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-50'
+                      }`}
+                    >
+                      <span>{formatMonthName(item.month)}</span>
+                      <span className="font-mono">({formatCurrency(item.net)})</span>
+                    </button>
+                  ))}
+
+                  {!existingPayment && (
+                    <button
+                      type="button"
+                      onClick={() => setSettlementTarget(month)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+                        resolvedTarget === month
+                          ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{formatMonthName(month)} (Current)</span>
+                      <span className="font-mono">({formatCurrency(settlementNetAmount)})</span>
+                    </button>
+                  )}
+
+                  {pendingPastMonths.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setSettlementTarget('all_past')}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+                        resolvedTarget === 'all_past'
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                          : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                      }`}
+                    >
+                      <span>All Past ({pendingPastMonths.length})</span>
+                      <span className="font-mono">({formatCurrency(totalPastPendingAmount)})</span>
+                    </button>
+                  )}
+
+                  {!existingPayment && netPayablePending > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSettlementTarget('all_pending')}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer border inline-flex items-center gap-1.5 ${
+                        resolvedTarget === 'all_pending'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
+                      }`}
+                    >
+                      <span>All Pending Total</span>
+                      <span className="font-mono">
+                        ({formatCurrency(totalPastPendingAmount + netPayablePending)})
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setIsSubmitting(true);
+                try {
+                  if (
+                    selectedMethod === 'Split' &&
+                    Math.abs(splitCash + splitUpi - activeSettlementNet) > 0.01
+                  ) {
+                    showToast(
+                      `Split total (₹${splitCash + splitUpi}) must match net total (₹${activeSettlementNet}).`,
+                      'error',
+                      'Invalid Split Amount'
+                    );
+                    setIsSubmitting(false);
+                    return;
+                  }
+
+                  let remainingSplitCash = selectedMethod === 'Split' ? splitCash : 0;
+                  let remainingSplitUpi = selectedMethod === 'Split' ? splitUpi : 0;
+
+                  for (const item of targetItemsToPay) {
+                    let itemCash = 0;
+                    let itemUpi = 0;
+                    if (selectedMethod === 'Split') {
+                      itemCash = Math.min(remainingSplitCash, item.net);
+                      itemUpi = Math.max(0, item.net - itemCash);
+                      remainingSplitCash = Math.max(0, remainingSplitCash - itemCash);
+                      remainingSplitUpi = Math.max(0, remainingSplitUpi - itemUpi);
+                    }
+
+                    const defaultNotes =
+                      selectedMethod === 'Split'
+                        ? `Split settlement: Cash ₹${itemCash} + UPI ₹${itemUpi}`
+                        : `${selectedMethod} salary settlement for ${formatMonthName(item.month)}`;
+
+                    const customNote =
+                      paymentNotes.trim() && targetItemsToPay.length > 1
+                        ? `${paymentNotes.trim()} (${formatMonthName(item.month)})`
+                        : paymentNotes.trim();
+
+                    await recordPayment({
+                      branchId: staff.branchId || '',
+                      date: paymentDate,
+                      month: item.month,
+                      staffId: staff.id,
+                      staffName: staff.name,
+                      dailyWage: staff.wage,
+                      daysPresent: item.effectiveDays,
+                      otHours: item.otHours,
+                      otRate: staff.otRate,
+                      otEarnings: item.otEarnings,
+                      gross: item.gross,
+                      advance: item.advance,
+                      loanDeduct: item.loanDeduct,
+                      net: item.net,
+                      status: 'Paid',
+                      paymentMethod: selectedMethod,
+                      splitCash: itemCash,
+                      splitUpi: itemUpi,
+                      notes: customNote || defaultNotes,
+                    });
+                  }
+
+                  if (targetItemsToPay.length > 1) {
+                    showToast(
+                      `Cleared ${targetItemsToPay.length} months totaling ${formatCurrency(activeSettlementNet)} via ${selectedMethod} for ${staff.name}`,
+                      'success',
+                      'Pending Salaries Cleared'
+                    );
+                  } else {
+                    const paidItem = targetItemsToPay[0];
+                    showToast(
+                      `Salary of ${formatCurrency(paidItem.net)} for ${formatMonthName(paidItem.month)} settled via ${selectedMethod} for ${staff.name}`,
+                      'success',
+                      'Salary Settled'
+                    );
+                  }
+                  setSettlementTarget(month);
+                  setIsEditing(false);
+                } catch (err: any) {
+                  showToast(err.message || 'Failed to record settlement', 'error');
+                } finally {
+                  setIsSubmitting(false);
+                }
+              }}
+              className="space-y-4"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {/* Payment Method Selector (UPI / Cash / Bank Transfer) */}
+                <div className="sm:col-span-2 lg:col-span-1">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                    Payment Method <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="grid grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMethod('UPI')}
+                      className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                        selectedMethod === 'UPI'
+                          ? 'bg-white text-indigo-950 shadow-xs border border-indigo-200/80 font-bold'
+                          : 'text-slate-600 hover:text-slate-900 font-medium'
+                      }`}
+                    >
+                      <QrCode className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                      <span>UPI</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMethod('Cash')}
+                      className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                        selectedMethod === 'Cash'
+                          ? 'bg-white text-emerald-950 shadow-xs border border-emerald-200/80 font-bold'
+                          : 'text-slate-600 hover:text-slate-900 font-medium'
+                      }`}
+                    >
+                      <Banknote className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      <span>Cash</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMethod('Bank Transfer')}
+                      className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                        selectedMethod === 'Bank Transfer'
+                          ? 'bg-white text-blue-950 shadow-xs border border-blue-200/80 font-bold'
+                          : 'text-slate-600 hover:text-slate-900 font-medium'
+                      }`}
+                    >
+                      <Landmark className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span>Bank</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedMethod('Split');
+                        if (splitCash === 0 && splitUpi === 0) {
+                          const halfCash = Math.round(activeSettlementNet / 2);
+                          setSplitCash(halfCash);
+                          setSplitUpi(Math.max(0, activeSettlementNet - halfCash));
+                        }
+                      }}
+                      className={`py-2 px-1 text-xs font-bold rounded-lg transition-all flex items-center justify-center gap-1 cursor-pointer ${
+                        selectedMethod === 'Split'
+                          ? 'bg-white text-amber-950 shadow-xs border border-amber-300 font-bold'
+                          : 'text-slate-600 hover:text-slate-900 font-medium'
+                      }`}
+                      title="Split payment into Cash and UPI"
+                    >
+                      <Split className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>Split</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Payment Date */}
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                    Settlement Date <span className="text-rose-500">*</span>
+                  </label>
+                  <div className="relative">
+                    <Calendar className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="date"
+                      required
+                      value={paymentDate}
+                      onChange={(e) => setPaymentDate(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2 text-xs font-bold text-slate-900 border border-slate-300/80 rounded-xl bg-slate-50/60 hover:bg-white focus:bg-white focus:outline-hidden focus:border-emerald-600 focus:ring-3 focus:ring-emerald-500/15 transition-all"
+                    />
+                  </div>
+                </div>
+
+                {/* Remarks / Reference Notes */}
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                    Remarks / Ref ID
+                  </label>
                   <input
-                    type="date"
-                    required
-                    value={paymentDate}
-                    onChange={(e) => setPaymentDate(e.target.value)}
-                    className="w-full pl-9 pr-3 py-2 text-xs font-bold text-slate-900 border border-slate-300/80 rounded-xl bg-slate-50/60 hover:bg-white focus:bg-white focus:outline-hidden focus:border-emerald-600 focus:ring-3 focus:ring-emerald-500/15 transition-all"
+                    type="text"
+                    value={paymentNotes}
+                    onChange={(e) => setPaymentNotes(e.target.value)}
+                    placeholder={
+                      selectedMethod === 'UPI'
+                        ? 'e.g. GPay / PhonePe Txn ID'
+                        : selectedMethod === 'Cash'
+                        ? 'e.g. Handed over cash'
+                        : selectedMethod === 'Split'
+                        ? 'e.g. 10000 cash, 5000 UPI'
+                        : 'e.g. NEFT / IMPS ref'
+                    }
+                    className="w-full px-3 py-2 text-xs text-slate-900 border border-slate-300/80 rounded-xl bg-slate-50/60 hover:bg-white focus:bg-white focus:outline-hidden focus:border-emerald-600 focus:ring-3 focus:ring-emerald-500/15 transition-all"
                   />
                 </div>
               </div>
 
-              {/* Remarks / Reference Notes */}
-              <div>
-                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
-                  Remarks / Ref ID
-                </label>
-                <input
-                  type="text"
-                  value={paymentNotes}
-                  onChange={(e) => setPaymentNotes(e.target.value)}
-                  placeholder={
-                    selectedMethod === 'UPI'
-                      ? 'e.g. GPay / PhonePe Txn ID'
-                      : selectedMethod === 'Cash'
-                      ? 'e.g. Handed over cash'
-                      : selectedMethod === 'Split'
-                      ? 'e.g. 10000 cash, 5000 UPI'
-                      : 'e.g. NEFT / IMPS ref'
-                  }
-                  className="w-full px-3 py-2 text-xs text-slate-900 border border-slate-300/80 rounded-xl bg-slate-50/60 hover:bg-white focus:bg-white focus:outline-hidden focus:border-emerald-600 focus:ring-3 focus:ring-emerald-500/15 transition-all"
-                />
-              </div>
-            </div>
-
-            {/* Split Amount Inputs if Split is selected */}
-            {selectedMethod === 'Split' && (
-              <div className="p-3.5 bg-amber-50/70 border border-amber-200/90 rounded-2xl space-y-3">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Split className="w-4 h-4 text-amber-700" />
-                    <span className="text-xs font-bold uppercase tracking-wider text-amber-950">
-                      Split Payment Breakdown
+              {/* Split Amount Inputs if Split is selected */}
+              {selectedMethod === 'Split' && (
+                <div className="p-3.5 bg-amber-50/70 border border-amber-200/90 rounded-2xl space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Split className="w-4 h-4 text-amber-700" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-amber-950">
+                        Split Payment Breakdown
+                      </span>
+                    </div>
+                    <span
+                      className={`text-xs font-mono font-bold px-2 py-0.5 rounded-md border ${
+                        Math.abs(splitCash + splitUpi - activeSettlementNet) <= 0.01
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                          : 'bg-rose-50 text-rose-800 border-rose-300'
+                      }`}
+                    >
+                      Sum: {formatCurrency(splitCash + splitUpi)} / {formatCurrency(activeSettlementNet)}
                     </span>
                   </div>
-                  <span
-                    className={`text-xs font-mono font-bold px-2 py-0.5 rounded-md border ${
-                      splitCash + splitUpi === settlementNetAmount
-                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                        : 'bg-rose-50 text-rose-800 border-rose-300'
-                    }`}
-                  >
-                    Sum: {formatCurrency(splitCash + splitUpi)} / {formatCurrency(settlementNetAmount)}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="bg-white p-3 rounded-xl border border-amber-200 space-y-1.5">
+                      <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
+                        <span className="flex items-center gap-1.5">
+                          <Banknote className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>Cash Amount</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSplitCash(activeSettlementNet);
+                            setSplitUpi(0);
+                          }}
+                          className="text-[10px] text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          All Cash
+                        </button>
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                          ₹
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          max={activeSettlementNet}
+                          value={splitCash || ''}
+                          onChange={(e) => {
+                            const val = Math.max(0, Number(e.target.value) || 0);
+                            setSplitCash(val);
+                            setSplitUpi(Math.max(0, activeSettlementNet - val));
+                          }}
+                          placeholder="e.g. 10000"
+                          className="w-full pl-7 pr-3 py-1.5 text-xs font-mono font-bold text-slate-900 border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:border-amber-600"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="bg-white p-3 rounded-xl border border-amber-200 space-y-1.5">
+                      <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
+                        <span className="flex items-center gap-1.5">
+                          <QrCode className="w-3.5 h-3.5 text-violet-600" />
+                          <span>UPI / Online Amount</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSplitUpi(activeSettlementNet);
+                            setSplitCash(0);
+                          }}
+                          className="text-[10px] text-violet-700 hover:underline cursor-pointer"
+                        >
+                          All UPI
+                        </button>
+                      </label>
+                      <div className="relative">
+                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                          ₹
+                        </span>
+                        <input
+                          type="number"
+                          min="0"
+                          max={activeSettlementNet}
+                          value={splitUpi || ''}
+                          onChange={(e) => {
+                            const val = Math.max(0, Number(e.target.value) || 0);
+                            setSplitUpi(val);
+                            setSplitCash(Math.max(0, activeSettlementNet - val));
+                          }}
+                          placeholder="e.g. 5000"
+                          className="w-full pl-7 pr-3 py-1.5 text-xs font-mono font-bold text-slate-900 border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:border-amber-600"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {Math.abs(splitCash + splitUpi - activeSettlementNet) > 0.01 && (
+                    <p className="text-[11px] text-rose-700 font-semibold flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Difference: {formatCurrency(Math.abs(activeSettlementNet - (splitCash + splitUpi)))} (
+                        {splitCash + splitUpi < activeSettlementNet ? 'under by' : 'exceeds by'} this amount)
+                      </span>
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Settle Action Bar */}
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-100">
+                <div className="text-xs text-slate-500">
+                  Net settlement amount{' '}
+                  {targetItemsToPay.length > 1 && `(${targetItemsToPay.length} months)`}:{' '}
+                  <span className="font-mono font-black text-sm text-slate-900">
+                    {formatCurrency(activeSettlementNet)}
                   </span>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="bg-white p-3 rounded-xl border border-amber-200 space-y-1.5">
-                    <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <Banknote className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Cash Amount</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSplitCash(settlementNetAmount);
-                          setSplitUpi(0);
-                        }}
-                        className="text-[10px] text-emerald-700 hover:underline cursor-pointer"
-                      >
-                        All Cash
-                      </button>
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                        ₹
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        max={settlementNetAmount}
-                        value={splitCash || ''}
-                        onChange={(e) => {
-                          const val = Math.max(0, Number(e.target.value) || 0);
-                          setSplitCash(val);
-                          setSplitUpi(Math.max(0, settlementNetAmount - val));
-                        }}
-                        placeholder="e.g. 10000"
-                        className="w-full pl-7 pr-3 py-1.5 text-xs font-mono font-bold text-slate-900 border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:border-amber-600"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="bg-white p-3 rounded-xl border border-amber-200 space-y-1.5">
-                    <label className="text-[11px] font-bold text-slate-700 flex items-center justify-between">
-                      <span className="flex items-center gap-1.5">
-                        <QrCode className="w-3.5 h-3.5 text-violet-600" />
-                        <span>UPI / Online Amount</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSplitUpi(settlementNetAmount);
-                          setSplitCash(0);
-                        }}
-                        className="text-[10px] text-violet-700 hover:underline cursor-pointer"
-                      >
-                        All UPI
-                      </button>
-                    </label>
-                    <div className="relative">
-                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                        ₹
-                      </span>
-                      <input
-                        type="number"
-                        min="0"
-                        max={settlementNetAmount}
-                        value={splitUpi || ''}
-                        onChange={(e) => {
-                          const val = Math.max(0, Number(e.target.value) || 0);
-                          setSplitUpi(val);
-                          setSplitCash(Math.max(0, settlementNetAmount - val));
-                        }}
-                        placeholder="e.g. 5000"
-                        className="w-full pl-7 pr-3 py-1.5 text-xs font-mono font-bold text-slate-900 border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:border-amber-600"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {splitCash + splitUpi !== settlementNetAmount && (
-                  <p className="text-[11px] text-rose-700 font-semibold flex items-center gap-1">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      Difference: {formatCurrency(Math.abs(settlementNetAmount - (splitCash + splitUpi)))} (
-                      {splitCash + splitUpi < settlementNetAmount ? 'under by' : 'exceeds by'} this amount)
-                    </span>
-                  </p>
-                )}
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="w-full sm:w-auto px-6 py-2.5 text-xs font-black text-white bg-gradient-to-r from-emerald-600 via-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-[0.98] rounded-xl shadow-md shadow-emerald-600/20 transition-all inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Check className="w-4 h-4" />
+                  <span>
+                    {isEditing && existingPayment
+                      ? `Update Settlement (${formatCurrency(activeSettlementNet)})`
+                      : targetItemsToPay.length > 1
+                      ? `Pay All ${targetItemsToPay.length} Months via ${selectedMethod} (${formatCurrency(activeSettlementNet)})`
+                      : `Mark ${formatMonthName(resolvedTarget).split(' ')[0]} Paid via ${selectedMethod} (${formatCurrency(activeSettlementNet)})`}
+                  </span>
+                </button>
               </div>
-            )}
-
-            {/* Settle Action Bar */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-3 border-t border-slate-100">
-              <div className="text-xs text-slate-500">
-                Net settlement amount:{' '}
-                <span className="font-mono font-black text-sm text-slate-900">
-                  {formatCurrency(settlementNetAmount)}
-                </span>
-              </div>
-
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full sm:w-auto px-6 py-2.5 text-xs font-black text-white bg-gradient-to-r from-emerald-600 via-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 active:scale-[0.98] rounded-xl shadow-md shadow-emerald-600/20 transition-all inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <Check className="w-4 h-4" />
-                <span>
-                  {existingPayment
-                    ? `Update Settlement (${formatCurrency(settlementNetAmount)})`
-                    : `Mark Paid via ${selectedMethod} (${formatCurrency(settlementNetAmount)})`}
-                </span>
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+            </form>
+          </div>
+        )}
+      </div>
 
       {/* Sign-Off Signature Line (Print / Official Record) */}
       {/* <div className="pt-6 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-6 text-center text-xs text-slate-500">
