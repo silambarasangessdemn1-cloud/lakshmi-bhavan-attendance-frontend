@@ -7,7 +7,7 @@ import {
   Branch,
   User,
   TransferRequest,
-  EnrolledFaceStaff,
+  FaceChallenge,
   FaceMarkResult,
 } from '../types';
 
@@ -241,34 +241,42 @@ export const api = {
     });
   },
 
-  getStaffFaceDescriptors: async (branchId?: string): Promise<EnrolledFaceStaff[]> => {
+  getFaceChallenge: async (branchId?: string): Promise<FaceChallenge> => {
     const query = new URLSearchParams();
     if (branchId && branchId !== 'all') query.set('branchId', branchId);
     const qs = query.toString() ? `?${query.toString()}` : '';
-    const res = await request<ApiResponse<EnrolledFaceStaff[]>>(`/staff/face-descriptors${qs}`);
-    return res.data || [];
+    const res = await request<ApiResponse<FaceChallenge>>(`/staff/face-challenge${qs}`);
+    return res.data!;
   },
 
   enrollStaffFace: async (
     id: string,
-    descriptorsInput: number[] | number[][]
-  ): Promise<{ id: string; name?: string; branchId?: string; faceEnrolled: boolean; templateCount?: number }> => {
-    const descriptors: number[][] = Array.isArray(descriptorsInput[0])
-      ? (descriptorsInput as number[][])
-      : [descriptorsInput as number[]];
-
+    images: string[]
+  ): Promise<{
+    id: string;
+    name?: string;
+    branchId?: string;
+    faceEnrolled: boolean;
+    faceEnrollmentStatus?: 'enrolled';
+    faceModelName?: string;
+    faceModelVersion?: string;
+    templateCount?: number;
+  }> => {
     const res = await request<
-      ApiResponse<{ id: string; name?: string; branchId?: string; faceEnrolled: boolean; templateCount?: number }>
-    >(
-      `/staff/${encodeURIComponent(id)}/enroll-face`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          descriptor: descriptors[0],
-          descriptors,
-        }),
-      }
-    );
+      ApiResponse<{
+        id: string;
+        name?: string;
+        branchId?: string;
+        faceEnrolled: boolean;
+        faceEnrollmentStatus?: 'enrolled';
+        faceModelName?: string;
+        faceModelVersion?: string;
+        templateCount?: number;
+      }>
+    >(`/staff/${encodeURIComponent(id)}/enroll-face`, {
+      method: 'POST',
+      body: JSON.stringify({ images }),
+    });
     return res.data!;
   },
 
@@ -371,11 +379,14 @@ export const api = {
     });
   },
 
-  markFaceAttendance: async (
-    staffId: string,
-    action: 'auto' | 'check-in' | 'check-out' = 'auto',
-    overrideStatus: boolean = false
-  ): Promise<FaceMarkResult> => {
+  verifyFaceAttendance: async (params: {
+    imageBase64: string;
+    branchId?: string;
+    action?: 'auto' | 'check-in' | 'check-out';
+    overrideStatus?: boolean;
+    challengeNonce: string;
+    challengeVerified: boolean;
+  }): Promise<FaceMarkResult> => {
     const token = getAuthToken();
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -384,18 +395,26 @@ export const api = {
       headers['Authorization'] = `Bearer ${token}`;
     }
 
-    const response = await fetch(`${API_BASE}/attendance/face-mark`, {
+    const response = await fetch(`${API_BASE}/attendance/face-verify`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ staffId, action, overrideStatus }),
+      body: JSON.stringify({
+        imageBase64: params.imageBase64,
+        branchId: params.branchId || 'all',
+        action: params.action || 'auto',
+        overrideStatus: Boolean(params.overrideStatus),
+        challengeNonce: params.challengeNonce,
+        challengeVerified: Boolean(params.challengeVerified),
+      }),
     });
 
     const data: FaceMarkResult = await response.json().catch(() => ({
       success: false,
+      matched: false,
       message: `HTTP Error ${response.status}`,
     }));
 
-    // Preserve structured conflict (409) & debounce/mode notices (400) for UI handling
+    // Preserve structured conflict (409), duplicate debounce (400), and unmatched notices
     if (response.status === 409 || response.status === 400) {
       return data;
     }

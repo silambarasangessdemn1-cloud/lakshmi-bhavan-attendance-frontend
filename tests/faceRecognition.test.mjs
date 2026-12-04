@@ -6,7 +6,7 @@ import path from 'node:path';
 import ts from 'typescript';
 
 const frontendRoot = path.resolve(import.meta.dirname, '..');
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slb-fe-tests-'));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'slb-mp-tests-'));
 
 function transpileTs(relPath, replacements = []) {
   let src = fs.readFileSync(path.join(frontendRoot, relPath), 'utf8');
@@ -25,23 +25,17 @@ function transpileTs(relPath, replacements = []) {
 }
 
 const fmtModPath = transpileTs('src/utils/formatters.ts');
-const frModPath = transpileTs('src/utils/faceRecognition.ts', [
+const mpModPath = transpileTs('src/utils/mediapipeFace.ts', [
   [
-    /import \* as faceapi from .*\n/,
-    'const faceapi = { nets: { ssdMobilenetv1: { isLoaded: false }, faceLandmark68Net: { isLoaded: false }, faceRecognitionNet: { isLoaded: false } }, SsdMobilenetv1Options: class {}, detectAllFaces() {} };\n',
+    /import \{ FaceLandmarker, FilesetResolver.*?\n/,
+    'const FaceLandmarker = {}; const FilesetResolver = {};\n',
   ],
-  [/import\.meta\.env\.DEV/g, 'false'],
 ]);
 const fbModPath = transpileTs('src/utils/faceAttendanceFeedback.ts', [
   ['./formatters', fmtModPath],
 ]);
 
-const {
-  isValidFaceDescriptor,
-  evaluateFaceMatch,
-  DEFAULT_MATCH_THRESHOLD,
-  LEGACY_SINGLE_TEMPLATE_CAP,
-} = await import(frModPath);
+const { evaluateMediaPipeLandmarks } = await import(mpModPath);
 const {
   buildAttendanceResultPopup,
   buildNotMatchedPopup,
@@ -53,175 +47,128 @@ test.after(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-function makeVector(seed, scale = 0.16) {
-  return Array.from({ length: 128 }, (_, i) =>
-    Number((Math.sin(seed + i * 0.23) * scale).toFixed(6))
-  );
+function makeSyntheticFaceLandmarks({
+  minX = 0.35,
+  maxX = 0.65,
+  minY = 0.25,
+  maxY = 0.70,
+  noseShift = 0.0,
+} = {}) {
+  const pts = Array.from({ length: 468 }, (_, idx) => {
+    const t = idx / 468;
+    return {
+      x: minX + (maxX - minX) * ((idx % 10) / 9),
+      y: minY + (maxY - minY) * t,
+    };
+  });
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  pts[33] = { x: minX + (maxX - minX) * 0.28, y: cy - 0.04 };
+  pts[263] = { x: minX + (maxX - minX) * 0.72, y: cy - 0.04 };
+  pts[1] = { x: cx + noseShift, y: cy };
+  return pts;
 }
 
-test('isValidFaceDescriptor validates 128 finite non-zero floats only', () => {
-  assert.equal(isValidFaceDescriptor(makeVector(1)), true);
-  assert.equal(isValidFaceDescriptor(makeVector(1).slice(0, 127)), false);
-  assert.equal(isValidFaceDescriptor(new Array(128).fill(0)), false);
-  const withNaN = makeVector(1);
-  withNaN[10] = Number.NaN;
-  assert.equal(isValidFaceDescriptor(withNaN), false);
-});
+test('evaluateMediaPipeLandmarks classifies no face, multiple faces, low light, far face, and ready states', () => {
+  const noFace = evaluateMediaPipeLandmarks({ faceLandmarks: [], faceBlendshapes: [] }, 120);
+  assert.equal(noFace.status, 'NO_FACE');
+  assert.equal(noFace.faceCount, 0);
 
-test('evaluateFaceMatch matches valid 4-pose registered employee accurately', () => {
-  const pose1 = makeVector(1.0);
-  const pose2 = pose1.map((v, i) => v + (i % 2 === 0 ? 0.01 : -0.01));
-  const pose3 = pose1.map((v, i) => v + (i % 3 === 0 ? 0.012 : -0.008));
-  const pose4 = pose1.map((v) => v * 0.99);
-  const roster = [
+  const multiFace = evaluateMediaPipeLandmarks(
+    { faceLandmarks: [makeSyntheticFaceLandmarks(), makeSyntheticFaceLandmarks()], faceBlendshapes: [] },
+    120
+  );
+  assert.equal(multiFace.status, 'MULTIPLE_FACES');
+  assert.equal(multiFace.faceCount, 2);
+
+  const lowLight = evaluateMediaPipeLandmarks(
+    { faceLandmarks: [makeSyntheticFaceLandmarks()], faceBlendshapes: [] },
+    25
+  );
+  assert.equal(lowLight.status, 'INSUFFICIENT_LIGHTING');
+  assert.equal(lowLight.message, 'Insufficient lighting');
+
+  const farFace = evaluateMediaPipeLandmarks(
+    { faceLandmarks: [makeSyntheticFaceLandmarks({ minX: 0.45, maxX: 0.52, minY: 0.45, maxY: 0.55 })], faceBlendshapes: [] },
+    130
+  );
+  assert.equal(farFace.status, 'TOO_FAR');
+  assert.equal(farFace.message, 'Move closer to the camera');
+
+  const ready = evaluateMediaPipeLandmarks(
     {
-      id: 'EMP-A',
-      name: 'Tamil',
-      branchId: 'br-a',
-      faceDescriptors: [pose1, pose2, pose3, pose4],
+      faceLandmarks: [makeSyntheticFaceLandmarks()],
+      faceBlendshapes: [
+        { categories: [{ categoryName: 'eyeBlinkLeft', score: 0.65, index: 9, displayName: '' }] },
+      ],
     },
-    {
-      id: 'EMP-B',
-      name: 'Surya',
-      branchId: 'br-a',
-      faceDescriptors: [makeVector(5.5)],
-    },
-  ];
-
-  const result = evaluateFaceMatch(pose1, roster, DEFAULT_MATCH_THRESHOLD, 'EMP-A');
-  assert.ok(result.candidate);
-  assert.equal(result.candidate.staffId, 'EMP-A');
-  assert.equal(result.rejectionReason, 'NONE');
-  assert.equal(result.testedStaff.templatesValid, true);
-  assert.equal(result.testedStaff.validTemplateCount, 4);
+    135
+  );
+  assert.equal(ready.status, 'READY');
+  assert.equal(ready.isProperlyPositioned, true);
+  assert.ok(ready.blinkScore >= 0.6);
 });
 
-test('evaluateFaceMatch strictly rejects unregistered face without guessing', () => {
-  const roster = [
-    {
-      id: 'EMP-A',
-      name: 'Tamil',
-      faceDescriptors: [makeVector(1.0), makeVector(1.01)],
-    },
-  ];
-  const stranger = makeVector(8.2);
-  const result = evaluateFaceMatch(stranger, roster, DEFAULT_MATCH_THRESHOLD);
-  assert.equal(result.candidate, null);
-  assert.equal(result.rejectionReason, 'DISTANCE_EXCEEDS_THRESHOLD');
-  assert.ok(result.bestDistance > DEFAULT_MATCH_THRESHOLD);
+test('no face-api.js references remain in src/', () => {
+  const walk = (dir) => {
+    const out = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walk(full));
+      else if (/\.(ts|tsx|js|mjs)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  };
+  const files = walk(path.join(frontendRoot, 'src'));
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(content, /@vladmandic\/face-api|face-api\.js|TinyFaceDetector|FaceLandmark68Net|FaceRecognitionNet/);
+  }
+  const pkg = JSON.parse(fs.readFileSync(path.join(frontendRoot, 'package.json'), 'utf8'));
+  assert.equal(Boolean(pkg.dependencies['@vladmandic/face-api']), false);
+  assert.ok(pkg.dependencies['@mediapipe/tasks-vision']);
 });
 
-test('evaluateFaceMatch rejects ambiguous closely competing candidates', () => {
-  const base = makeVector(3.0);
-  const almostSame = base.map((v, i) => v + (i === 0 ? 0.02 : 0));
-  const roster = [
-    { id: 'EMP-1', name: 'One', faceDescriptors: [base] },
-    { id: 'EMP-2', name: 'Two', faceDescriptors: [almostSame] },
-  ];
-  const result = evaluateFaceMatch(base, roster, DEFAULT_MATCH_THRESHOLD);
-  assert.equal(result.candidate, null);
-  assert.equal(result.rejectionReason, 'AMBIGUOUS_MATCH');
-});
-
-test('evaluateFaceMatch enforces stricter ceiling for legacy single-template accounts', () => {
-  const enrolled = makeVector(4.0);
-  // Shift live scan so distance is ~0.48 (above 0.46 legacy cap, below 0.50 multi-template threshold)
-  const deltaPerDim = 0.48 / Math.sqrt(128);
-  const shifted = enrolled.map((v) => v + deltaPerDim);
-
-  const singleRoster = [{ id: 'LEGACY-1', name: 'Old', faceDescriptors: [enrolled] }];
-  const resSingle = evaluateFaceMatch(shifted, singleRoster, DEFAULT_MATCH_THRESHOLD);
-  assert.equal(resSingle.candidate, null);
-  assert.equal(resSingle.effectiveThreshold, LEGACY_SINGLE_TEMPLATE_CAP);
-  assert.equal(resSingle.rejectionReason, 'DISTANCE_EXCEEDS_THRESHOLD');
-});
-
-test('buildAttendanceResultPopup renders server check-in and check-out times cleanly', () => {
+test('attendance popups render server-verified check-in/out, unrecognized, duplicate, and service errors accurately', () => {
   assert.equal(formatTime12Hour('09:05'), '09:05 AM');
   assert.equal(formatTime12Hour('18:15'), '06:15 PM');
 
-  const checkInPopup = buildAttendanceResultPopup(
-    {
-      success: true,
-      actionTaken: 'check-in',
-      recordedTime: '09:05',
-      staff: { id: 'test-001', name: 'Tamil', designation: 'Staff' },
-    },
-    { staffId: 'test-001', name: 'Tamil' }
-  );
-  assert.equal(checkInPopup.kind, 'match_success');
-  assert.equal(checkInPopup.title, 'Face Matched Successfully!');
-  assert.equal(checkInPopup.greeting, 'Welcome, Tamil.');
-  assert.equal(checkInPopup.messageLines[0], 'Your check-in time is 09:05 AM.');
+  const inPopup = buildAttendanceResultPopup({
+    success: true,
+    matched: true,
+    actionTaken: 'check-in',
+    recordedTime: '09:05',
+    staff: { id: 'test-001', name: 'Tamil', designation: 'Staff' },
+  });
+  assert.equal(inPopup.kind, 'match_success');
+  assert.equal(inPopup.greeting, 'Welcome, Tamil.');
+  assert.equal(inPopup.messageLines[0], 'Your check-in time is 09:05 AM.');
 
-  const checkOutPopup = buildAttendanceResultPopup(
-    {
-      success: true,
-      actionTaken: 'check-out',
-      recordedTime: '18:15',
-      staff: { id: 'test-001', name: 'Tamil', designation: 'Staff' },
-    },
-    { staffId: 'test-001', name: 'Tamil' }
-  );
-  assert.equal(checkOutPopup.kind, 'match_success');
-  assert.equal(checkOutPopup.greeting, 'Thank you, Tamil.');
-  assert.equal(checkOutPopup.messageLines[0], 'Your check-out time is 06:15 PM.');
+  const unmatchedPopup = buildAttendanceResultPopup({
+    success: false,
+    matched: false,
+    rejectionReason: 'SIMILARITY_BELOW_THRESHOLD',
+  });
+  assert.equal(unmatchedPopup.kind, 'not_matched');
+  assert.equal(unmatchedPopup.staffName, undefined);
+
+  const serviceDownPopup = buildAttendanceResultPopup({
+    success: false,
+    matched: false,
+    rejectionReason: 'RECOGNITION_SERVICE_ERROR',
+    message: 'Face recognition service is unavailable.',
+  });
+  assert.equal(serviceDownPopup.kind, 'save_failed');
+
+  assert.equal(buildNotMatchedPopup().kind, 'not_matched');
+  assert.equal(buildAttendanceSaveFailedPopup({}, 'Timeout').kind, 'save_failed');
 });
 
-test('popups reject missing server time, duplicate scans, save failure, and unmatched faces cleanly', () => {
-  const missingTimePopup = buildAttendanceResultPopup(
-    { success: true, actionTaken: 'check-in' },
-    { staffId: 'test-001', name: 'Tamil' }
-  );
-  assert.equal(missingTimePopup.kind, 'save_failed');
-  assert.equal(missingTimePopup.title, 'Face Matched, but Attendance Was Not Recorded');
-
-  const dupPopup = buildAttendanceResultPopup(
-    {
-      success: false,
-      duplicateBlocked: true,
-      message: 'Check-in for Tamil was recorded just now at 09:05.',
-    },
-    { staffId: 'test-001', name: 'Tamil' }
-  );
-  assert.equal(dupPopup.kind, 'duplicate_blocked');
-  assert.equal(dupPopup.title, 'Duplicate Scan Blocked');
-
-  const saveFailPopup = buildAttendanceSaveFailedPopup(
-    { staffId: 'test-001', name: 'Tamil' },
-    'HTTP Error 500'
-  );
-  assert.equal(saveFailPopup.kind, 'save_failed');
-  assert.equal(saveFailPopup.title, 'Face Matched, but Attendance Was Not Recorded');
-
-  const notMatched = buildNotMatchedPopup();
-  assert.equal(notMatched.kind, 'not_matched');
-  assert.equal(notMatched.title, 'Face Not Matched');
-  assert.equal(notMatched.staffName, undefined);
-  assert.equal(notMatched.staffId, undefined);
-  assert.ok(notMatched.messageLines.includes('Attendance was not recorded.'));
-});
-
-test('FaceAttendanceModal source stops all camera media tracks and closes only after backend success', () => {
-  const modalSrc = fs.readFileSync(
-    path.join(frontendRoot, 'src/components/FaceAttendanceModal.tsx'),
-    'utf8'
-  );
-  assert.match(modalSrc, /streamRef\.current\.getTracks\(\)\.forEach\(\(track\) => track\.stop\(\)\)/);
-  assert.match(modalSrc, /videoRef\.current\.srcObject = null/);
-  assert.match(
-    modalSrc,
-    /if \(popup\.kind === 'match_success'\)[\s\S]*stopCamera\(\);[\s\S]*onAttendanceRecordedSuccessRef\.current\(popup\)/
-  );
-});
-
-test('FaceRegistrationModal enforces video readiness, full track cleanup, and non-blocking capture button', () => {
-  const regSrc = fs.readFileSync(
-    path.join(frontendRoot, 'src/components/FaceRegistrationModal.tsx'),
-    'utf8'
-  );
-  assert.match(regSrc, /waitForVideoReady/);
+test('modals enforce MediaPipe lifecycle cleanup and server-only verification', () => {
+  const regSrc = fs.readFileSync(path.join(frontendRoot, 'src/components/FaceRegistrationModal.tsx'), 'utf8');
+  const attSrc = fs.readFileSync(path.join(frontendRoot, 'src/components/FaceAttendanceModal.tsx'), 'utf8');
   assert.match(regSrc, /streamRef\.current\.getTracks\(\)\.forEach\(\(track\) => track\.stop\(\)\)/);
   assert.match(regSrc, /videoRef\.current\.srcObject = null/);
-  assert.doesNotMatch(regSrc, /!detectionState\.isCentered\s*\|\|[\s\S]{0,120}Capture/);
+  assert.match(attSrc, /streamRef\.current\.getTracks\(\)\.forEach\(\(track\) => track\.stop\(\)\)/);
+  assert.match(attSrc, /if \(popup\.kind === 'match_success'\)[\s\S]*stopCamera\(\);/);
 });

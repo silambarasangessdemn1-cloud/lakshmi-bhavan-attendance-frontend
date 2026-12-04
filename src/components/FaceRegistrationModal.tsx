@@ -15,13 +15,13 @@ import { StaffMember } from '../types';
 import { useStaff } from '../context/StaffContext';
 import { useAuth } from '../context/AuthContext';
 import {
-  loadFaceRecognitionModels,
-  getModelLoadState,
-  detectFaceInVideo,
-  isValidFaceDescriptor,
-  calculateEuclideanDistance,
-  FaceDetectionResult,
-} from '../utils/faceRecognition';
+  loadMediaPipeFaceLandmarker,
+  getMediaPipeModelState,
+  detectFaceFrameWithMediaPipe,
+  drawMediaPipeOverlay,
+  captureCompressedFrame,
+  MediaPipeDetectionFrame,
+} from '../utils/mediapipeFace';
 import { StaffAvatar } from './StaffAvatar';
 
 interface FaceRegistrationModalProps {
@@ -36,30 +36,23 @@ const ENROLLMENT_POSES = [
   {
     id: 'front',
     shortLabel: 'Front',
-    title: 'Step 1 of 4: Straight Front',
-    instruction: 'Look straight into the camera with a neutral expression.',
+    title: 'Sample 1 of 3: Straight Front',
+    instruction: 'Look straight into the camera inside the frame.',
   },
   {
-    id: 'left',
-    shortLabel: 'Slight Left',
-    title: 'Step 2 of 4: Slight Left',
-    instruction: 'Turn head slightly left (~10°) while keeping both eyes visible.',
-  },
-  {
-    id: 'right',
-    shortLabel: 'Slight Right',
-    title: 'Step 3 of 4: Slight Right',
-    instruction: 'Turn head slightly right (~10°) while keeping both eyes visible.',
+    id: 'angle',
+    shortLabel: 'Slight Angle',
+    title: 'Sample 2 of 3: Slight Angle',
+    instruction: 'Turn your head slightly (~10°) while keeping your face visible.',
   },
   {
     id: 'natural',
     shortLabel: 'Natural',
-    title: 'Step 4 of 4: Normal Pose',
-    instruction: 'Look naturally at the camera under normal room lighting.',
+    title: 'Sample 3 of 3: Natural Lighting',
+    instruction: 'Look naturally at the camera for final InsightFace enrollment.',
   },
 ] as const;
 
-const REGISTRATION_DETECT_OPTS = { minConfidence: 0.40, minHeightRatio: 0.08 };
 const CAMERA_INIT_TIMEOUT_MS = 15000;
 
 function waitForVideoReady(video: HTMLVideoElement, timeoutMs = CAMERA_INIT_TIMEOUT_MS): Promise<void> {
@@ -119,7 +112,7 @@ function getCameraErrorMessage(err: any): string {
   if (msg === 'CAMERA_TIMEOUT') {
     return 'Camera initialization timed out — verify browser permissions and retry.';
   }
-  return err?.message || 'Unable to start camera or load face recognition models.';
+  return err?.message || 'Unable to initialize camera or MediaPipe detector.';
 }
 
 export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
@@ -137,13 +130,17 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     ? `${staffBranch.name} (${staffBranch.code})`
     : staff.branchId || 'All / Unassigned Branch';
 
+  const isEnrolledCurrentModel =
+    Boolean(staff.faceEnrolled) && staff.faceEnrollmentStatus !== 'pending_reenrollment';
+
   const [mode, setMode] = useState<'view' | 'capture'>(() =>
-    staff.faceEnrolled ? 'view' : 'capture'
+    isEnrolledCurrentModel ? 'view' : 'capture'
   );
-  const [isLoadingModels, setIsLoadingModels] = useState<boolean>(true);
+  const [isLoadingModel, setIsLoadingModel] = useState<boolean>(true);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraRetrySeq, setCameraRetrySeq] = useState<number>(0);
+  const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(() => {
     if (import.meta.env.DEV) return true;
     try {
@@ -168,29 +165,18 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     apiError: null,
   });
 
-  const [detectionState, setDetectionState] = useState<{
-    detected: boolean;
-    isCentered: boolean;
-    multipleFaces: boolean;
-    faceCount: number;
-    score: number;
-    descriptorLength: number;
-    descriptorValid: boolean;
-    message: string;
-    descriptor: number[] | null;
-  }>({
-    detected: false,
-    isCentered: false,
-    multipleFaces: false,
+  const [frameState, setFrameState] = useState<MediaPipeDetectionFrame>({
+    status: 'CAMERA_NOT_READY',
     faceCount: 0,
-    score: 0,
-    descriptorLength: 0,
-    descriptorValid: false,
-    message: 'Starting camera…',
-    descriptor: null,
+    brightness: 0,
+    blinkScore: 0,
+    yawRatio: 0,
+    rollRatio: 0,
+    isProperlyPositioned: false,
+    message: 'Initializing camera',
   });
 
-  const [capturedSamples, setCapturedSamples] = useState<number[][]>([]);
+  const [capturedImages, setCapturedImages] = useState<string[]>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saveStatusMessage, setSaveStatusMessage] = useState<string | null>(null);
   const [isCapturing, setIsCapturing] = useState<boolean>(false);
@@ -198,30 +184,27 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   const [verifiedEnrollment, setVerifiedEnrollment] = useState<{
     templateCount: number;
     branchId: string;
+    modelName?: string;
+    modelVersion?: string;
   } | null>(null);
   const [registrationSuccess, setRegistrationSuccess] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const scanTimerRef = useRef<number | null>(null);
+  const animRef = useRef<number | null>(null);
   const isCapturingRef = useRef<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
-  const lastValidDescriptorRef = useRef<{ descriptor: number[]; timestamp: number } | null>(null);
   const isComponentMounted = useRef<boolean>(true);
   const wasOpenRef = useRef<boolean>(false);
 
-  const currentStepIdx = Math.min(capturedSamples.length, ENROLLMENT_POSES.length - 1);
+  const currentStepIdx = Math.min(capturedImages.length, ENROLLMENT_POSES.length - 1);
   const currentPose = ENROLLMENT_POSES[currentStepIdx];
-  const knownExplicitTemplates =
-    Array.isArray(staff.faceDescriptors) && staff.faceDescriptors.length > 0
-      ? staff.faceDescriptors.length
-      : null;
 
-  // Stop camera tracks cleanly and detach media stream
   const stopCamera = useCallback(() => {
-    if (scanTimerRef.current) {
-      window.clearTimeout(scanTimerRef.current);
-      scanTimerRef.current = null;
+    if (animRef.current) {
+      window.clearTimeout(animRef.current);
+      animRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
@@ -231,10 +214,13 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       videoRef.current.pause();
       videoRef.current.srcObject = null;
     }
+    if (overlayCanvasRef.current) {
+      const ctx = overlayCanvasRef.current.getContext('2d');
+      ctx?.clearRect(0, 0, overlayCanvasRef.current.width, overlayCanvasRef.current.height);
+    }
     setCameraActive(false);
   }, []);
 
-  // Initialize view/capture mode ONLY when the modal opens/closes
   useEffect(() => {
     if (isOpen) {
       isComponentMounted.current = true;
@@ -245,12 +231,12 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         setSaveStatusMessage(null);
         setCameraError(null);
         setSubmitError(null);
-        setCapturedSamples([]);
+        setCapturedImages([]);
+        setCameraEnabled(true);
         setIsCapturing(false);
         isCapturingRef.current = false;
         isSubmittingRef.current = false;
-        lastValidDescriptorRef.current = null;
-        setMode(staff.faceEnrolled ? 'view' : 'capture');
+        setMode(isEnrolledCurrentModel ? 'view' : 'capture');
       }
     } else {
       wasOpenRef.current = false;
@@ -260,11 +246,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       isComponentMounted.current = false;
       stopCamera();
     };
-  }, [isOpen, stopCamera]);
+  }, [isOpen, isEnrolledCurrentModel, stopCamera]);
 
-  // Start webcam and load models when in capture mode
   useEffect(() => {
-    if (!isOpen || mode !== 'capture') {
+    if (!isOpen || mode !== 'capture' || !cameraEnabled) {
       stopCamera();
       return;
     }
@@ -296,69 +281,59 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       throw lastErr || new Error('Unable to access camera.');
     }
 
-    async function initCameraAndModels() {
-      setIsLoadingModels(true);
+    async function initCameraAndModel() {
+      setIsLoadingModel(true);
       setCameraActive(false);
       setCameraError(null);
-      setDetectionState({
-        detected: false,
-        isCentered: false,
-        multipleFaces: false,
+      setFrameState({
+        status: 'CAMERA_NOT_READY',
         faceCount: 0,
-        score: 0,
-        descriptorLength: 0,
-        descriptorValid: false,
-        message: 'Starting camera…',
-        descriptor: null,
+        brightness: 0,
+        blinkScore: 0,
+        yawRatio: 0,
+        rollRatio: 0,
+        isProperlyPositioned: false,
+        message: 'Loading face detection model',
       });
 
-      // Check HTTPS / browser support
       if (
         typeof window !== 'undefined' &&
         !window.isSecureContext &&
         window.location.hostname !== 'localhost' &&
         window.location.hostname !== '127.0.0.1'
       ) {
-        const msg = 'Camera requires a secure HTTPS connection.';
-        setIsLoadingModels(false);
-        setCameraError(msg);
-        setDiagInfo((prev) => ({ ...prev, permissionStatus: 'blocked-insecure', cameraStatus: 'error' }));
+        setIsLoadingModel(false);
+        setCameraError('Camera requires a secure HTTPS connection.');
+        setDiagInfo((p) => ({ ...p, permissionStatus: 'blocked-insecure', cameraStatus: 'error' }));
         return;
       }
 
       if (!navigator?.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-        const msg = 'Unsupported browser: camera API is not available.';
-        setIsLoadingModels(false);
-        setCameraError(msg);
-        setDiagInfo((prev) => ({ ...prev, permissionStatus: 'unsupported', cameraStatus: 'error' }));
+        setIsLoadingModel(false);
+        setCameraError('Unsupported browser: camera API is not available.');
+        setDiagInfo((p) => ({ ...p, permissionStatus: 'unsupported', cameraStatus: 'error' }));
         return;
       }
 
-      // Inspect browser camera permission status safely if supported
       try {
         if (navigator.permissions?.query) {
           const perm = await navigator.permissions.query({ name: 'camera' as PermissionName });
-          if (isMounted) {
-            setDiagInfo((prev) => ({ ...prev, permissionStatus: perm.state }));
-          }
+          if (isMounted) setDiagInfo((p) => ({ ...p, permissionStatus: perm.state }));
         } else {
-          setDiagInfo((prev) => ({ ...prev, permissionStatus: 'unavailable' }));
+          setDiagInfo((p) => ({ ...p, permissionStatus: 'unavailable' }));
         }
       } catch {
-        if (isMounted) {
-          setDiagInfo((prev) => ({ ...prev, permissionStatus: 'unavailable' }));
-        }
+        if (isMounted) setDiagInfo((p) => ({ ...p, permissionStatus: 'unavailable' }));
       }
 
       try {
-        setDiagInfo((prev) => ({ ...prev, cameraStatus: 'loading models' }));
-        await loadFaceRecognitionModels();
+        setDiagInfo((p) => ({ ...p, cameraStatus: 'loading mediapipe model' }));
+        await loadMediaPipeFaceLandmarker();
         if (!isMounted) return;
-        setIsLoadingModels(false);
-        setDiagInfo((prev) => ({ ...prev, cameraStatus: 'requesting stream' }));
+        setIsLoadingModel(false);
+        setDiagInfo((p) => ({ ...p, cameraStatus: 'initializing camera' }));
 
         const stream = await acquireCameraStream();
-
         if (!isMounted || !isComponentMounted.current) {
           stream.getTracks().forEach((t) => t.stop());
           return;
@@ -375,51 +350,41 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
             return;
           }
           setCameraActive(true);
-          setDiagInfo((prev) => ({
-            ...prev,
+          setDiagInfo((p) => ({
+            ...p,
             permissionStatus: 'granted',
             cameraStatus: 'ready',
             videoReadyState: vid.readyState,
             videoDimensions: `${vid.videoWidth}x${vid.videoHeight}`,
           }));
-          setDetectionState((prev) => ({
-            ...prev,
-            message: 'Camera ready — position your face in the frame',
-          }));
           startDetectionLoop();
         }
       } catch (err: any) {
         if (!isMounted) return;
-        const friendlyError = getCameraErrorMessage(err);
-        console.error('[FaceRegistration] Camera or model error:', {
-          name: err?.name,
-          message: err?.message,
-          failedModelUrl: getModelLoadState().failedModelUrl,
-        });
-        setIsLoadingModels(false);
-        setCameraError(friendlyError);
-        setDiagInfo((prev) => ({
-          ...prev,
+        setIsLoadingModel(false);
+        const msg = getCameraErrorMessage(err);
+        setCameraError(msg);
+        setDiagInfo((p) => ({
+          ...p,
           permissionStatus:
             err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError'
               ? 'denied'
-              : prev.permissionStatus,
-          cameraStatus: `error (${err?.name || err?.message || 'failed'})`,
+              : p.permissionStatus,
+          cameraStatus: `error (${err?.name || 'failed'})`,
         }));
       }
     }
 
-    initCameraAndModels();
+    initCameraAndModel();
 
     return () => {
       isMounted = false;
       stopCamera();
     };
-  }, [isOpen, mode, cameraRetrySeq, stopCamera]);
+  }, [isOpen, mode, cameraEnabled, cameraRetrySeq, stopCamera]);
 
-  // Real-time detection loop (throttled after each inference to keep camera smooth)
   const startDetectionLoop = () => {
-    const loop = async () => {
+    const loop = () => {
       if (
         !videoRef.current ||
         !streamRef.current ||
@@ -430,177 +395,102 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         return;
       }
 
-      if (isCapturingRef.current || isSubmittingRef.current) {
-        scanTimerRef.current = window.setTimeout(loop, 180);
-        return;
-      }
-
-      try {
-        const vid = videoRef.current;
-        const result: FaceDetectionResult = await detectFaceInVideo(vid, REGISTRATION_DETECT_OPTS);
-        if (!isComponentMounted.current || !streamRef.current) return;
-
-        setDiagInfo((prev) => ({
-          ...prev,
-          videoReadyState: vid.readyState,
-          videoDimensions: `${vid.videoWidth}x${vid.videoHeight}`,
-        }));
-
-        if (result.status === 'OK') {
-          const descriptorValid = isValidFaceDescriptor(result.descriptor);
-          if (descriptorValid) {
-            lastValidDescriptorRef.current = {
-              descriptor: result.descriptor,
-              timestamp: Date.now(),
-            };
+      if (!isCapturingRef.current && !isSubmittingRef.current) {
+        try {
+          const vid = videoRef.current;
+          const next = detectFaceFrameWithMediaPipe(vid);
+          setFrameState(next);
+          if (overlayCanvasRef.current) {
+            drawMediaPipeOverlay(overlayCanvasRef.current, vid, next);
           }
-          setDetectionState({
-            detected: descriptorValid,
-            isCentered: result.isCentered,
-            multipleFaces: false,
-            faceCount: result.faceCount,
-            score: result.score,
-            descriptorLength: result.descriptor.length,
-            descriptorValid,
-            message: descriptorValid
-              ? 'Face detected — hold still and capture'
-              : 'Could not capture face — try again',
-            descriptor: descriptorValid ? result.descriptor : null,
-          });
-        } else if (result.status === 'MULTIPLE_FACES') {
-          lastValidDescriptorRef.current = null;
-          setDetectionState({
-            detected: false,
-            isCentered: false,
-            multipleFaces: true,
-            faceCount: result.faceCount,
-            score: 0,
-            descriptorLength: 0,
-            descriptorValid: false,
-            message: 'Multiple faces detected — ensure only one person is visible',
-            descriptor: null,
-          });
-        } else {
-          setDetectionState({
-            detected: false,
-            isCentered: false,
-            multipleFaces: false,
-            faceCount: result.faceCount,
-            score: result.score,
-            descriptorLength: 0,
-            descriptorValid: false,
-            message: 'No face detected — move closer and face the camera',
-            descriptor: null,
-          });
+          setDiagInfo((p) => ({
+            ...p,
+            videoReadyState: vid.readyState,
+            videoDimensions: `${vid.videoWidth}x${vid.videoHeight}`,
+          }));
+        } catch {
+          // Skip transient frame error
         }
-      } catch {
-        // Frame skipped
       }
 
       if (isComponentMounted.current && streamRef.current) {
-        scanTimerRef.current = window.setTimeout(loop, 140);
+        animRef.current = window.setTimeout(loop, 110);
       }
     };
 
-    scanTimerRef.current = window.setTimeout(loop, 100);
+    animRef.current = window.setTimeout(loop, 80);
   };
 
-  const handleCapturePose = async () => {
+  const handleCaptureSample = async () => {
     if (isCapturingRef.current || isSubmittingRef.current) return;
     if (!videoRef.current || !streamRef.current || !cameraActive) {
-      setSubmitError('Camera is not ready yet. Wait for video preview before capturing.');
+      setSubmitError('Camera is not active yet. Start camera before capturing.');
       return;
     }
 
     isCapturingRef.current = true;
     setIsCapturing(true);
     setSubmitError(null);
-    setSaveStatusMessage('Capturing face…');
+    setSaveStatusMessage('Processing face capture…');
 
-    let capturedVector: number[] | null = null;
     try {
-      const freshResult = await detectFaceInVideo(videoRef.current, REGISTRATION_DETECT_OPTS);
-      if (!isComponentMounted.current) return;
-
-      if (freshResult.status === 'MULTIPLE_FACES') {
-        const msg = 'Multiple faces detected — ensure only one person is visible';
-        setSubmitError(msg);
+      const check = detectFaceFrameWithMediaPipe(videoRef.current);
+      if (check.faceCount === 0) {
+        setSubmitError('No face detected — position your face inside the frame and retry.');
         setSaveStatusMessage(null);
-        showToast(msg, 'error');
         return;
       }
-
-      if (freshResult.status === 'OK' && isValidFaceDescriptor(freshResult.descriptor)) {
-        capturedVector = freshResult.descriptor;
-      } else if (
-        lastValidDescriptorRef.current &&
-        Date.now() - lastValidDescriptorRef.current.timestamp <= 700 &&
-        isValidFaceDescriptor(lastValidDescriptorRef.current.descriptor)
-      ) {
-        capturedVector = lastValidDescriptorRef.current.descriptor;
-      }
-
-      if (!capturedVector || !isValidFaceDescriptor(capturedVector)) {
-        const msg = 'Could not capture face — try again';
-        setSubmitError(msg);
+      if (check.faceCount > 1) {
+        setSubmitError('Multiple faces detected — ensure only one person is visible.');
         setSaveStatusMessage(null);
-        showToast(msg, 'info');
         return;
       }
-
-      const newSample = capturedVector.map((v) => Number(v.toFixed(6)));
-      if (!isValidFaceDescriptor(newSample)) {
-        const msg = 'Could not capture face — try again';
-        setSubmitError(msg);
+      if (check.status === 'INSUFFICIENT_LIGHTING') {
+        setSubmitError('Insufficient lighting — move to brighter even lighting and retry.');
+        setSaveStatusMessage(null);
+        return;
+      }
+      if (check.status === 'TOO_FAR') {
+        setSubmitError('Move closer to the camera before capturing.');
         setSaveStatusMessage(null);
         return;
       }
 
-      // Consistency guard across poses: reject only if clearly a different person swaps in mid-capture
-      if (capturedSamples.length > 0) {
-        const distFromFirst = calculateEuclideanDistance(newSample, capturedSamples[0]);
-        if (distFromFirst > 0.68) {
-          const msg = `Captured face differed too much from Step 1 (dist: ${distFromFirst.toFixed(2)}). Keep the same person looking at the camera and retry.`;
-          setSubmitError(msg);
-          setSaveStatusMessage(null);
-          showToast(msg, 'error', 'Pose Check Failed');
-          return;
-        }
-      }
+      const imageDataUrl = captureCompressedFrame(videoRef.current, 640, 0.88);
+      const nextImages =
+        capturedImages.length >= ENROLLMENT_POSES.length
+          ? [...capturedImages.slice(0, ENROLLMENT_POSES.length - 1), imageDataUrl]
+          : [...capturedImages, imageDataUrl];
 
-      const nextSamples =
-        capturedSamples.length >= ENROLLMENT_POSES.length
-          ? [...capturedSamples.slice(0, ENROLLMENT_POSES.length - 1), newSample]
-          : [...capturedSamples, newSample];
+      setCapturedImages(nextImages);
 
-      setCapturedSamples(nextSamples);
-
-      if (nextSamples.length < ENROLLMENT_POSES.length) {
+      if (nextImages.length < ENROLLMENT_POSES.length) {
         setSaveStatusMessage(null);
         showToast(
-          `${currentPose.shortLabel} captured (${nextSamples.length}/${ENROLLMENT_POSES.length}). Next: ${ENROLLMENT_POSES[nextSamples.length].shortLabel}.`,
+          `${currentPose.shortLabel} captured (${nextImages.length}/${ENROLLMENT_POSES.length}). Next: ${ENROLLMENT_POSES[nextImages.length].shortLabel}.`,
           'info'
         );
         return;
       }
 
-      // Save all 4 validated 128-D vectors to backend and verify retrieval before showing success
       isSubmittingRef.current = true;
       setIsSubmitting(true);
-      setSaveStatusMessage('Saving face registration…');
-      setDiagInfo((prev) => ({ ...prev, apiStatus: 'saving', apiError: null }));
+      setSaveStatusMessage('Saving face registration via InsightFace…');
+      setDiagInfo((p) => ({ ...p, apiStatus: 'saving', apiError: null }));
 
-      const res = await enrollStaffFace(staff.id, nextSamples);
+      const res = await enrollStaffFace(staff.id, nextImages);
       if (!isComponentMounted.current) return;
 
-      if (res.success && (res.verifiedCount || 0) >= nextSamples.length) {
+      if (res.success && (res.verifiedCount || 0) >= nextImages.length) {
         setVerifiedEnrollment({
-          templateCount: res.verifiedCount || nextSamples.length,
+          templateCount: res.verifiedCount || nextImages.length,
           branchId: res.branchId || staff.branchId || '',
+          modelName: res.modelName,
+          modelVersion: res.modelVersion,
         });
-        setDiagInfo((prev) => ({
-          ...prev,
-          apiStatus: `saved (${res.verifiedCount || nextSamples.length} templates verified)`,
+        setDiagInfo((p) => ({
+          ...p,
+          apiStatus: `saved (${res.modelName || 'insightface'} · ${res.verifiedCount} samples)`,
           apiError: null,
         }));
         setRegistrationSuccess(true);
@@ -608,17 +498,15 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         stopCamera();
         if (onSuccess) onSuccess();
       } else {
-        const errMsg =
-          res.message ||
-          'Could not save face registration. Please verify employee status/branch and retry.';
-        setDiagInfo((prev) => ({ ...prev, apiStatus: 'failed', apiError: errMsg }));
+        const errMsg = res.message || 'Could not save face registration. Please retry.';
+        setDiagInfo((p) => ({ ...p, apiStatus: 'failed', apiError: errMsg }));
         setSubmitError(errMsg);
         setSaveStatusMessage(null);
       }
     } catch (err: any) {
       if (!isComponentMounted.current) return;
-      const msg = err?.message || 'Failed to save face registration. Please try again.';
-      setDiagInfo((prev) => ({ ...prev, apiStatus: 'error', apiError: msg }));
+      const msg = err?.message || 'Failed to enroll face. Please try again.';
+      setDiagInfo((p) => ({ ...p, apiStatus: 'error', apiError: msg }));
       setSubmitError(msg);
       setSaveStatusMessage(null);
       showToast(msg, 'error');
@@ -634,7 +522,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
 
   const handleDeleteFace = async () => {
     const confirm = window.confirm(
-      `Remove face registration for "${staff.name}" (${staff.id})?\n\nThey will no longer be able to check in via face recognition until re-registered.`
+      `Remove face registration for "${staff.name}" (${staff.id})?\n\nThey will no longer be able to verify via face recognition until re-registered.`
     );
     if (!confirm) return;
 
@@ -642,7 +530,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     try {
       const res = await deleteStaffFace(staff.id);
       if (res.success) {
-        setCapturedSamples([]);
+        setCapturedImages([]);
         setMode('capture');
         if (onDeleted) onDeleted();
       }
@@ -655,6 +543,16 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
 
   if (!isOpen) return null;
 
+  const mpModel = getMediaPipeModelState();
+  const canCapture =
+    cameraActive &&
+    cameraEnabled &&
+    frameState.faceCount === 1 &&
+    frameState.status !== 'INSUFFICIENT_LIGHTING' &&
+    frameState.status !== 'TOO_FAR' &&
+    !isCapturing &&
+    !isSubmitting;
+
   return (
     <div
       onClick={(e) => {
@@ -666,7 +564,6 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh]"
       >
-        {/* Top Header */}
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center">
@@ -676,7 +573,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               <h3 className="text-sm sm:text-base font-bold text-white flex items-center gap-2">
                 Face Registration
                 <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                  4-Angle Biometrics
+                  MediaPipe + InsightFace
                 </span>
               </h3>
               <p className="text-xs text-slate-400">
@@ -694,7 +591,6 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                     : 'bg-slate-800 text-slate-300 border-slate-700 hover:text-white'
                 }`}
-                title="Toggle safe registration diagnostics"
               >
                 Diagnostics
               </button>
@@ -709,7 +605,6 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
           </div>
         </div>
 
-        {/* Content Body */}
         <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
           {registrationSuccess ? (
             <div className="py-6 text-center space-y-4 animate-in fade-in zoom-in-95 duration-200">
@@ -719,7 +614,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               <div>
                 <h4 className="text-lg font-bold text-slate-900">Face registered successfully</h4>
                 <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-                  Biometric templates were saved to the backend and re-verified for attendance recognition.
+                  Encrypted face embeddings saved via InsightFace for server-verified attendance.
                 </p>
               </div>
               <div className="mx-auto max-w-sm bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-left space-y-1.5 text-xs">
@@ -736,9 +631,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   <span className="font-semibold text-slate-800 text-right">{staffBranchDisplay}</span>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <span className="text-slate-500">Enrollment Status</span>
+                  <span className="text-slate-500">Model / Templates</span>
                   <span className="font-bold text-emerald-700">
-                    Enrolled &amp; Verified ({verifiedEnrollment?.templateCount || 4} Pose Templates)
+                    {verifiedEnrollment?.modelName || 'auraface-v1'} ({verifiedEnrollment?.templateCount || 3} samples)
                   </span>
                 </div>
               </div>
@@ -750,8 +645,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 Done
               </button>
             </div>
-          ) : mode === 'view' && staff.faceEnrolled ? (
-            /* View Enrolled Status Mode */
+          ) : mode === 'view' && isEnrolledCurrentModel ? (
             <div className="space-y-4">
               <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-2xl flex items-center gap-4">
                 <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-emerald-600/20">
@@ -761,27 +655,14 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-emerald-900">Biometric Profile Registered</span>
                     <span className="text-[10px] font-bold bg-emerald-200/80 text-emerald-800 px-2 py-0.5 rounded-full">
-                      {knownExplicitTemplates
-                        ? `${knownExplicitTemplates} ${knownExplicitTemplates === 1 ? 'Template' : 'Pose Templates'}`
-                        : 'Enrolled Active'}
+                      {staff.faceModelName || 'InsightFace'} &bull; {staff.faceTemplateCount || 3} samples
                     </span>
                   </div>
                   <p className="text-xs text-emerald-700/80 mt-0.5">
-                    {knownExplicitTemplates === 1
-                      ? 'Legacy single template registered. Re-register with 4 poses for maximum accuracy.'
-                      : 'Facial biometrics active in backend for strict attendance verification.'}
+                    Server-verified embeddings encrypted at rest for attendance recognition.
                   </p>
                 </div>
               </div>
-
-              {knownExplicitTemplates === 1 && (
-                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <span>
-                    Upgrade recommended: click <strong>Re-register (4 Angles)</strong> below to capture front, left, right, and natural samples.
-                  </span>
-                </div>
-              )}
 
               <div className="flex items-center gap-3 p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80">
                 <StaffAvatar name={staff.name} photo={staff.photo} size="md" />
@@ -804,24 +685,33 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    setCapturedSamples([]);
+                    setCapturedImages([]);
+                    setCameraError(null);
+                    setSubmitError(null);
                     setMode('capture');
                   }}
                   className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  <span>Re-register (4 Angles)</span>
+                  <span>Re-register Face</span>
                 </button>
               </div>
             </div>
           ) : (
-            /* Guided 4-Pose Camera Capture Mode */
             <div className="space-y-3.5">
-              {/* Step Progress Bar */}
-              <div className="grid grid-cols-4 gap-1.5">
+              {staff.faceEnrollmentStatus === 'pending_reenrollment' && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Legacy face data requires re-enrollment with the updated MediaPipe + InsightFace system before attendance scanning.
+                  </span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-1.5">
                 {ENROLLMENT_POSES.map((pose, idx) => {
-                  const isDone = idx < capturedSamples.length;
-                  const isCurrent = idx === capturedSamples.length;
+                  const isDone = idx < capturedImages.length;
+                  const isCurrent = idx === capturedImages.length;
                   return (
                     <div
                       key={pose.id}
@@ -842,26 +732,33 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 })}
               </div>
 
-              {/* Current Pose Prompt */}
               <div className="px-3.5 py-2.5 bg-indigo-50/80 border border-indigo-200 rounded-xl flex items-center justify-between gap-2">
                 <div>
                   <p className="text-xs font-bold text-indigo-950">{currentPose.title}</p>
                   <p className="text-[11px] text-indigo-700">{currentPose.instruction}</p>
                 </div>
-                {capturedSamples.length > 0 && !isSubmitting && (
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setCapturedSamples([]);
-                      setSubmitError(null);
-                    }}
-                    className="px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 rounded-lg inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                    title="Restart 4-step capture"
+                    onClick={() => setCameraEnabled((v) => !v)}
+                    className="px-2 py-1 text-[11px] font-semibold bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 rounded-lg cursor-pointer"
                   >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Reset</span>
+                    {cameraEnabled ? 'Stop Cam' : 'Start Cam'}
                   </button>
-                )}
+                  {capturedImages.length > 0 && !isSubmitting && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCapturedImages([]);
+                        setSubmitError(null);
+                      }}
+                      className="px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Reset</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {saveStatusMessage && (
@@ -878,55 +775,41 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 </div>
               )}
 
-              {showDiagnostics && (() => {
-                const modelState = getModelLoadState();
-                const captureBlockedReason = !cameraActive
-                  ? 'camera_not_ready'
-                  : !detectionState.detected
-                  ? 'no_valid_face'
-                  : detectionState.multipleFaces
-                  ? 'multiple_faces'
-                  : !detectionState.descriptorValid
-                  ? 'invalid_descriptor'
-                  : isCapturing
-                  ? 'capturing'
-                  : isSubmitting
-                  ? 'saving'
-                  : null;
-                return (
-                  <div className="p-2.5 bg-slate-900 text-slate-200 rounded-xl font-mono text-[10px] grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 border border-slate-700">
-                    <div>Permission: <span className="text-sky-300">{diagInfo.permissionStatus}</span></div>
-                    <div>Camera: <span className={cameraError ? 'text-rose-400' : 'text-emerald-400'}>{diagInfo.cameraStatus}</span></div>
-                    <div>Video Ready: <span className="text-sky-300">readyState={diagInfo.videoReadyState} ({diagInfo.videoDimensions})</span></div>
-                    <div>Models: <span className={modelState.error ? 'text-rose-400' : 'text-emerald-400'}>{modelState.status}</span></div>
-                    {modelState.failedModelUrl && (
-                      <div className="sm:col-span-2 text-rose-400 truncate">Failed URL: {modelState.failedModelUrl}</div>
-                    )}
-                    <div>Faces Detected: <span className="text-sky-300">{detectionState.faceCount} (score {detectionState.score.toFixed(2)})</span></div>
-                    <div>Capture Button: <span className={captureBlockedReason ? 'text-amber-400' : 'text-emerald-400'}>{captureBlockedReason ? `disabled (${captureBlockedReason})` : 'enabled'}</span></div>
-                    <div>Descriptor: <span className={detectionState.descriptorValid ? 'text-emerald-400' : 'text-amber-400'}>{detectionState.descriptorLength}D ({detectionState.descriptorValid ? 'valid' : 'none/invalid'})</span></div>
-                    <div>API Status: <span className={diagInfo.apiError ? 'text-rose-400' : 'text-emerald-400'}>{diagInfo.apiStatus}</span></div>
-                    {diagInfo.apiError && (
-                      <div className="sm:col-span-2 text-rose-400 truncate">API Error: {diagInfo.apiError}</div>
-                    )}
-                    <div className="sm:col-span-2 truncate text-slate-400">
-                      Employee: {staff.id} &bull; Branch: {staff.branchId || 'NONE'} &bull; Poses: {capturedSamples.length}/4
-                    </div>
-                  </div>
-                );
-              })()}
+              {showDiagnostics && (
+                <div className="p-2.5 bg-slate-900 text-slate-200 rounded-xl font-mono text-[10px] grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 border border-slate-700">
+                  <div>Permission: <span className="text-sky-300">{diagInfo.permissionStatus}</span></div>
+                  <div>Camera: <span className={cameraError ? 'text-rose-400' : 'text-emerald-400'}>{diagInfo.cameraStatus}</span></div>
+                  <div>Video: <span className="text-sky-300">ready={diagInfo.videoReadyState} ({diagInfo.videoDimensions})</span></div>
+                  <div>MediaPipe: <span className={mpModel.error ? 'text-rose-400' : 'text-emerald-400'}>{mpModel.status}</span></div>
+                  <div>Faces: <span className="text-sky-300">{frameState.faceCount} · light={frameState.brightness}</span></div>
+                  <div>Capture: <span className={canCapture ? 'text-emerald-400' : 'text-amber-400'}>{canCapture ? 'enabled' : 'disabled'}</span></div>
+                  <div>API Status: <span className={diagInfo.apiError ? 'text-rose-400' : 'text-emerald-400'}>{diagInfo.apiStatus}</span></div>
+                  <div>Samples: <span className="text-slate-300">{capturedImages.length}/3 ({staff.id})</span></div>
+                </div>
+              )}
 
-              {/* Camera Preview Area */}
               <div className="relative w-full aspect-4/3 bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-inner flex items-center justify-center">
-                {isLoadingModels && !cameraError && (
+                {isLoadingModel && cameraEnabled && !cameraError && (
                   <div className="absolute inset-0 bg-slate-950/90 z-20 flex flex-col items-center justify-center text-white gap-2 p-4 text-center">
                     <Loader2 className="w-8 h-8 animate-spin text-emerald-400" />
-                    <p className="text-xs font-medium text-slate-300">Starting camera…</p>
-                    <p className="text-[10px] text-slate-500">Loading facial recognition models &amp; camera stream</p>
+                    <p className="text-xs font-medium text-slate-300">Loading face detection model</p>
+                    <p className="text-[10px] text-slate-500">Initializing camera &amp; MediaPipe FaceLandmarker</p>
                   </div>
                 )}
 
-                {cameraError ? (
+                {!cameraEnabled ? (
+                  <div className="p-6 text-center text-slate-300 space-y-2">
+                    <Camera className="w-10 h-10 mx-auto text-slate-400" />
+                    <p className="text-xs font-semibold text-white">Camera paused</p>
+                    <button
+                      type="button"
+                      onClick={() => setCameraEnabled(true)}
+                      className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl cursor-pointer"
+                    >
+                      Start Camera
+                    </button>
+                  </div>
+                ) : cameraError ? (
                   <div className="p-6 text-center text-rose-300 space-y-3">
                     <AlertCircle className="w-10 h-10 mx-auto text-rose-400" />
                     <p className="text-xs font-semibold text-white">{cameraError}</p>
@@ -948,46 +831,40 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                       autoPlay
                       className="w-full h-full object-cover transform -scale-x-100"
                     />
-
-                    {/* Oval Face Positioning Guide Overlay */}
-                    <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center">
-                      <div
-                        className={`w-48 h-60 sm:w-56 sm:h-68 rounded-[50%] border-2 transition-all duration-200 ${
-                          detectionState.multipleFaces
-                            ? 'border-rose-500 ring-4 ring-rose-500/30'
-                            : detectionState.detected
-                            ? 'border-emerald-400 ring-4 ring-emerald-500/20 shadow-lg shadow-emerald-500/30'
-                            : 'border-white/40 border-dashed'
-                        }`}
-                      />
+                    <canvas
+                      ref={overlayCanvasRef}
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    />
+                    <div className="absolute bottom-3 left-0 right-0 pointer-events-none flex justify-center px-3">
                       <span
-                        className={`mt-3 px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md transition-colors ${
-                          detectionState.multipleFaces
+                        className={`px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md transition-colors ${
+                          frameState.status === 'MULTIPLE_FACES'
                             ? 'bg-rose-600/90 text-white'
-                            : detectionState.detected
+                            : frameState.isProperlyPositioned
                             ? 'bg-emerald-500/90 text-white ring-1 ring-emerald-400'
+                            : frameState.faceCount === 1
+                            ? 'bg-amber-500/90 text-white'
                             : 'bg-slate-900/80 text-slate-300'
                         }`}
                       >
-                        {saveStatusMessage || (cameraActive ? detectionState.message : 'Starting camera…')}
+                        {saveStatusMessage || (cameraActive ? frameState.message : 'Initializing camera')}
                       </span>
                     </div>
                   </>
                 )}
               </div>
 
-              {/* Instructions & Capture Action */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
                 <p className="text-[11px] text-slate-500 text-center sm:text-left">
-                  Position your face cleanly inside the frame, then capture each pose ({capturedSamples.length}/4 done).
+                  Capture {ENROLLMENT_POSES.length} natural poses cleanly inside the frame ({capturedImages.length}/3 done).
                 </p>
 
                 <div className="flex items-center gap-2 w-full sm:w-auto">
-                  {staff.faceEnrolled && (
+                  {isEnrolledCurrentModel && (
                     <button
                       type="button"
                       onClick={() => {
-                        setCapturedSamples([]);
+                        setCapturedImages([]);
                         setMode('view');
                       }}
                       className="px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
@@ -997,15 +874,8 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={handleCapturePose}
-                    disabled={
-                      !cameraActive ||
-                      !detectionState.detected ||
-                      !detectionState.descriptorValid ||
-                      detectionState.multipleFaces ||
-                      isCapturing ||
-                      isSubmitting
-                    }
+                    onClick={handleCaptureSample}
+                    disabled={!canCapture}
                     className="flex-1 sm:flex-initial px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {isCapturing ? (
@@ -1022,9 +892,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                       <>
                         <Camera className="w-4 h-4" />
                         <span>
-                          {capturedSamples.length < ENROLLMENT_POSES.length - 1
-                            ? `Capture ${currentPose.shortLabel} (${capturedSamples.length + 1}/4)`
-                            : 'Capture Final & Save (4/4)'}
+                          {capturedImages.length < ENROLLMENT_POSES.length - 1
+                            ? `Capture ${currentPose.shortLabel} (${capturedImages.length + 1}/3)`
+                            : 'Capture Final & Save (3/3)'}
                         </span>
                       </>
                     )}

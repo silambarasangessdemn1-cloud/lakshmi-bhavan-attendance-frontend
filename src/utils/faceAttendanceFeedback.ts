@@ -19,50 +19,54 @@ export interface FaceScanPopupState {
   messageLines: string[];
 }
 
-/**
- * Builds the failure popup shown when a live face fails matching against registered staff.
- * Never reveals any guessed employee name or identity.
- */
-export function buildNotMatchedPopup(): FaceScanPopupState {
+export function buildNotMatchedPopup(detail?: string): FaceScanPopupState {
   return {
     kind: 'not_matched',
-    title: 'Face Not Matched',
+    title: 'Employee Not Recognized',
     messageLines: [
-      'Your face could not be matched with a registered employee.',
+      'Your face could not be matched with an authorized registered employee.',
       'Attendance was not recorded.',
-      'Please try again or contact your manager.',
+      ...(detail ? [detail] : ['Please try again or contact your manager.']),
     ],
   };
 }
 
-/**
- * Builds the popup shown when a face matches, but attendance saving fails on the backend or network.
- */
 export function buildAttendanceSaveFailedPopup(
-  candidate: { staffId: string; name: string },
+  candidate: { staffId?: string; name?: string },
   errorDetail?: string
 ): FaceScanPopupState {
   return {
     kind: 'save_failed',
-    title: 'Face Matched, but Attendance Was Not Recorded',
+    title: 'Verification Could Not Save Attendance',
     staffName: candidate.name,
     staffId: candidate.staffId,
     messageLines: [
-      'We could not save your attendance. Please try again or contact your manager.',
+      'We could not record attendance right now. Please try again or contact your manager.',
       ...(errorDetail ? [errorDetail] : []),
     ],
   };
 }
 
-/**
- * Translates the backend face-mark response into the exact verification popup without guessing times client-side.
- */
 export function buildAttendanceResultPopup(
   res: FaceMarkResult,
-  candidate: { staffId: string; name: string }
+  fallbackCandidate?: { staffId?: string; name?: string }
 ): FaceScanPopupState {
-  const employeeName = res.staff?.name || candidate.name;
-  const employeeId = res.staff?.id || candidate.staffId;
+  const employeeName = res.staff?.name || fallbackCandidate?.name;
+  const employeeId = res.staff?.id || fallbackCandidate?.staffId;
+
+  if (res.matched === false && !res.duplicateBlocked && !res.alreadyCompleted && !res.conflict) {
+    if (res.rejectionReason === 'RECOGNITION_SERVICE_ERROR') {
+      return buildAttendanceSaveFailedPopup(
+        {},
+        res.message || 'Face recognition service is unavailable.'
+      );
+    }
+    return buildNotMatchedPopup(
+      res.rejectionReason === 'NO_INSIGHTFACE_ENROLLED_EMPLOYEES'
+        ? res.message
+        : undefined
+    );
+  }
 
   if (res.duplicateBlocked) {
     return {
@@ -93,7 +97,7 @@ export function buildAttendanceResultPopup(
       staffName: employeeName,
       staffId: employeeId,
       messageLines: [
-        res.message || `Today's attendance for ${employeeName} is already completed.`,
+        res.message || `Today's attendance for ${employeeName || 'employee'} is already completed.`,
         ...(timeSummary ? [timeSummary] : []),
       ],
     };
@@ -105,18 +109,17 @@ export function buildAttendanceResultPopup(
       (res.actionTaken === 'check-out' ? res.data?.outTime : res.data?.inTime);
     const formattedSavedTime = formatTime12Hour(rawSavedTime);
 
-    // Require an actual server-saved time before showing attendance recorded confirmation
-    if (!formattedSavedTime) {
+    if (!formattedSavedTime || !employeeName || !employeeId) {
       return buildAttendanceSaveFailedPopup(
         { staffId: employeeId, name: employeeName },
-        'Server confirmation did not include the saved attendance time.'
+        'Server confirmation did not include verified employee or saved attendance time.'
       );
     }
 
     if (res.actionTaken === 'check-out') {
       return {
         kind: 'match_success',
-        title: 'Face Matched Successfully!',
+        title: 'Employee Verified — Attendance Successfully Recorded',
         greeting: `Thank you, ${employeeName}.`,
         staffName: employeeName,
         staffId: employeeId,
@@ -124,14 +127,14 @@ export function buildAttendanceResultPopup(
         timeLabel: formattedSavedTime,
         messageLines: [
           `Your check-out time is ${formattedSavedTime}.`,
-          'Attendance recorded successfully.',
+          'Attendance successfully recorded.',
         ],
       };
     }
 
     return {
       kind: 'match_success',
-      title: 'Face Matched Successfully!',
+      title: 'Employee Verified — Attendance Successfully Recorded',
       greeting: `Welcome, ${employeeName}.`,
       staffName: employeeName,
       staffId: employeeId,
@@ -139,7 +142,7 @@ export function buildAttendanceResultPopup(
       timeLabel: formattedSavedTime,
       messageLines: [
         `Your check-in time is ${formattedSavedTime}.`,
-        'Attendance recorded successfully.',
+        'Attendance successfully recorded.',
       ],
     };
   }

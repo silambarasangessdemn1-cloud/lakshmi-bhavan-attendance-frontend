@@ -48,19 +48,24 @@ interface StaffContextType {
   replaceDateAttendance: (date: string, records: AttendanceRecord[]) => Promise<void>;
   markAllPresentForDate: (date: string) => Promise<void>;
   deleteAttendance: (staffId: string, date: string) => Promise<void>;
-  recordFaceAttendance: (
-    staffId: string,
-    action?: 'auto' | 'check-in' | 'check-out',
-    overrideStatus?: boolean
-  ) => Promise<FaceMarkResult>;
+  verifyFaceAttendance: (params: {
+    imageBase64: string;
+    branchId?: string;
+    action?: 'auto' | 'check-in' | 'check-out';
+    overrideStatus?: boolean;
+    challengeNonce: string;
+    challengeVerified: boolean;
+  }) => Promise<FaceMarkResult>;
   enrollStaffFace: (
     staffId: string,
-    descriptors: number[] | number[][]
+    images: string[]
   ) => Promise<{
     success: boolean;
     message?: string;
     verifiedCount?: number;
     branchId?: string;
+    modelName?: string;
+    modelVersion?: string;
   }>;
   deleteStaffFace: (staffId: string) => Promise<{ success: boolean; message?: string }>;
   getAttendanceForStaffAndMonth: (staffId: string, month: string) => AttendanceRecord[];
@@ -469,13 +474,16 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const recordFaceAttendance = async (
-    staffId: string,
-    action: 'auto' | 'check-in' | 'check-out' = 'auto',
-    overrideStatus: boolean = false
-  ): Promise<FaceMarkResult> => {
+  const verifyFaceAttendance = async (params: {
+    imageBase64: string;
+    branchId?: string;
+    action?: 'auto' | 'check-in' | 'check-out';
+    overrideStatus?: boolean;
+    challengeNonce: string;
+    challengeVerified: boolean;
+  }): Promise<FaceMarkResult> => {
     try {
-      const res = await api.markFaceAttendance(staffId, action, overrideStatus);
+      const res = await api.verifyFaceAttendance(params);
       if (res.success && res.data) {
         const updatedRecord = res.data;
         setAttendance((prev) => {
@@ -494,98 +502,65 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } catch (err: any) {
       return {
         success: false,
-        message: err.message || 'Failed to record face attendance',
+        matched: false,
+        message: err.message || 'Failed to verify face attendance',
       };
     }
   };
 
   const enrollStaffFace = async (
     staffId: string,
-    descriptorsInput: number[] | number[][]
-  ): Promise<{ success: boolean; message?: string; verifiedCount?: number; branchId?: string }> => {
+    images: string[]
+  ): Promise<{
+    success: boolean;
+    message?: string;
+    verifiedCount?: number;
+    branchId?: string;
+    modelName?: string;
+    modelVersion?: string;
+  }> => {
     try {
-      const descriptors: number[][] = Array.isArray(descriptorsInput[0])
-        ? (descriptorsInput as number[][])
-        : [descriptorsInput as number[]];
-
-      const validLocally =
-        descriptors.length > 0 &&
-        descriptors.every(
-          (vec) =>
-            Array.isArray(vec) &&
-            vec.length === 128 &&
-            vec.every((n) => typeof n === 'number' && Number.isFinite(n))
-        );
-      if (!validLocally) {
+      if (!Array.isArray(images) || images.length === 0) {
         return {
           success: false,
-          message: 'Captured face descriptor failed local 128-D finite validation.',
+          message: 'At least one valid captured image is required.',
         };
       }
 
-      const saved = await api.enrollStaffFace(staffId, descriptors);
+      const saved = await api.enrollStaffFace(staffId, images);
       if (!saved || !saved.faceEnrolled) {
         return {
           success: false,
-          message: 'Backend did not confirm face enrollment.',
+          message: 'Backend did not confirm InsightFace enrollment.',
         };
       }
 
-      // Immediately verify the saved biometric templates can be retrieved again from the backend
-      const targetBranch = saved.branchId || getStaff(staffId)?.branchId || 'all';
-      const retrievedRoster = await api.getStaffFaceDescriptors(targetBranch);
       const normalizedTargetId = staffId.trim().toLowerCase();
-      const verifiedEntry = retrievedRoster.find(
-        (s) => (s.id || '').trim().toLowerCase() === normalizedTargetId
-      );
-
-      if (!verifiedEntry) {
-        return {
-          success: false,
-          message:
-            'Face was uploaded, but the template was not returned by the recognition endpoint (check if employee is Active and branch assignment matches).',
-        };
-      }
-
-      const retrievedTemplates =
-        Array.isArray(verifiedEntry.faceDescriptors) && verifiedEntry.faceDescriptors.length > 0
-          ? verifiedEntry.faceDescriptors
-          : verifiedEntry.faceDescriptor
-          ? [verifiedEntry.faceDescriptor]
-          : [];
-
-      const retrievedValid =
-        retrievedTemplates.length >= descriptors.length &&
-        retrievedTemplates.every(
-          (vec) =>
-            Array.isArray(vec) &&
-            vec.length === 128 &&
-            vec.every((n) => typeof n === 'number' && Number.isFinite(n))
-        );
-
-      if (!retrievedValid) {
-        return {
-          success: false,
-          message: 'Retrieved template failed 128-D integrity check after saving.',
-        };
-      }
-
       setStaff((prev) =>
         prev.map((s) =>
           s.id.trim().toLowerCase() === normalizedTargetId
-            ? { ...s, faceEnrolled: true }
+            ? {
+                ...s,
+                faceEnrolled: true,
+                faceEnrollmentStatus: 'enrolled',
+                faceModelName: saved.faceModelName || s.faceModelName,
+                faceModelVersion: saved.faceModelVersion || s.faceModelVersion,
+                faceTemplateCount: saved.templateCount || images.length,
+              }
             : s
         )
       );
       showToast(
-        `Face enrolled & verified (${retrievedTemplates.length} template${retrievedTemplates.length > 1 ? 's' : ''})`,
+        `Face enrolled (${saved.templateCount || images.length} sample${(saved.templateCount || images.length) > 1 ? 's' : ''})`,
         'success',
         'Face Registration'
       );
       return {
         success: true,
-        verifiedCount: retrievedTemplates.length,
-        branchId: verifiedEntry.branchId || saved.branchId || '',
+        verifiedCount: saved.templateCount || images.length,
+        branchId: saved.branchId || '',
+        modelName: saved.faceModelName,
+        modelVersion: saved.faceModelVersion,
       };
     } catch (err: any) {
       showToast(err.message || 'Failed to enroll face', 'error', 'Face Registration');
@@ -596,10 +571,18 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const deleteStaffFace = async (staffId: string): Promise<{ success: boolean; message?: string }> => {
     try {
       await api.deleteStaffFace(staffId);
+      const normalizedTargetId = staffId.trim().toLowerCase();
       setStaff((prev) =>
         prev.map((s) =>
-          s.id === staffId
-            ? { ...s, faceEnrolled: false, faceDescriptor: undefined, faceDescriptors: undefined }
+          s.id.trim().toLowerCase() === normalizedTargetId
+            ? {
+                ...s,
+                faceEnrolled: false,
+                faceEnrollmentStatus: 'not_enrolled',
+                faceModelName: '',
+                faceModelVersion: '',
+                faceTemplateCount: 0,
+              }
             : s
         )
       );
@@ -978,7 +961,7 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         replaceDateAttendance,
         markAllPresentForDate,
         deleteAttendance,
-        recordFaceAttendance,
+        verifyFaceAttendance,
         enrollStaffFace,
         deleteStaffFace,
         getAttendanceForStaffAndMonth,
