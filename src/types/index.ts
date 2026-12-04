@@ -70,7 +70,8 @@ export interface StaffMember {
   monthlyLoanDeduction?: number; // Automatic monthly repayment collected from salary
   autoLoanDeduct?: boolean; // Whether repayment is automatically collected from overall monthly salary
   photo?: string; // Base64 data URL
-  faceDescriptor?: number[]; // 128-d biometric facial feature embedding
+  faceDescriptor?: number[]; // Primary 128-d biometric facial feature embedding (legacy single-template compatible)
+  faceDescriptors?: number[][]; // Multiple pose/lighting 128-d biometric embeddings per employee
   faceEnrolled?: boolean; // Whether face recognition is registered
   aadhaarNumber?: string; // 12-digit Aadhaar Card Number
   aadhaarCard?: string; // Cloudinary URL or fallback image
@@ -97,7 +98,8 @@ export interface EnrolledFaceStaff {
   name: string;
   branchId?: string;
   photo?: string;
-  faceDescriptor: number[];
+  faceDescriptor?: number[];
+  faceDescriptors: number[][];
 }
 
 export interface FaceMarkResult {

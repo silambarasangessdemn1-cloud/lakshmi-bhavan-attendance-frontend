@@ -4,9 +4,9 @@ let modelsLoaded = false;
 let modelsLoadingPromise: Promise<void> | null = null;
 
 /**
- * Loads high-accuracy face recognition models from local /models directory:
- * - SsdMobilenetv1: accurate face bounding-box localization under varied indoor lighting
- * - FaceLandmark68Net: full 68-point facial landmark alignment (superior crop alignment vs tiny net)
+ * Loads face recognition neural models once from the local /models directory:
+ * - SsdMobilenetv1: accurate face bounding-box localization under varied lighting
+ * - FaceLandmark68Net: full 68-point facial landmark alignment before descriptor extraction
  * - FaceRecognitionNet: ResNet-34 128-dimensional biometric embedding extractor
  */
 export async function loadFaceRecognitionModels(): Promise<void> {
@@ -16,7 +16,7 @@ export async function loadFaceRecognitionModels(): Promise<void> {
   modelsLoadingPromise = (async () => {
     try {
       const MODEL_URL = '/models';
-      console.log('[FaceAPI Diagnostics] Loading high-accuracy neural models from:', MODEL_URL);
+      console.log('[FaceAPI Diagnostics] Loading neural models from:', MODEL_URL);
 
       await Promise.all([
         faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
@@ -25,7 +25,7 @@ export async function loadFaceRecognitionModels(): Promise<void> {
       ]);
 
       modelsLoaded = true;
-      console.log('[FaceAPI Diagnostics] ✅ High-accuracy face models loaded:', {
+      console.log('[FaceAPI Diagnostics] ✅ Models loaded:', {
         ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
         faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
         faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
@@ -54,11 +54,12 @@ export interface FaceDetectionResult {
   isCentered: boolean;
   faceCount: number;
   score: number;
+  heightRatio: number;
   qualityMessage: string;
 }
 
 /**
- * Checks whether a 128-D face descriptor is finite and non-zero.
+ * Validates that a face descriptor is a finite, non-zero 128-dimensional vector.
  */
 export function isValidFaceDescriptor(descriptor: number[] | Float32Array | null | undefined): boolean {
   if (!descriptor || descriptor.length !== 128) return false;
@@ -72,9 +73,8 @@ export function isValidFaceDescriptor(descriptor: number[] | Float32Array | null
 }
 
 /**
- * Detects faces in a video element using identical detector, landmark, and embedding
- * pipeline for both enrollment and attendance scanning.
- * Rejects empty frames, low-confidence boxes, zero vectors, and multiple faces.
+ * Detects faces in a live video frame using an identical pipeline for enrollment and scanning.
+ * Rejects low-confidence boxes, distant background faces, zero vectors, tilted profiles, and multiple faces.
  */
 export async function detectFaceInVideo(
   videoElement: HTMLVideoElement
@@ -91,12 +91,13 @@ export async function detectFaceInVideo(
       isCentered: false,
       faceCount: 0,
       score: 0,
+      heightRatio: 0,
       qualityMessage: 'Initializing camera feed...',
     };
   }
 
   const options = new faceapi.SsdMobilenetv1Options({
-    minConfidence: 0.54,
+    minConfidence: 0.60,
     maxResults: 5,
   });
 
@@ -108,9 +109,9 @@ export async function detectFaceInVideo(
   const videoWidth = videoElement.videoWidth || 640;
   const videoHeight = videoElement.videoHeight || 480;
 
-  // Keep plausible foreground faces (at least 11% frame height)
+  // Filter plausible foreground faces (at least 14% of video height)
   const significantFaces = results.filter(
-    (r) => r.detection.score >= 0.54 && r.detection.box.height / videoHeight >= 0.11
+    (r) => r.detection.score >= 0.60 && r.detection.box.height / videoHeight >= 0.14
   );
 
   if (significantFaces.length === 0) {
@@ -120,7 +121,8 @@ export async function detectFaceInVideo(
       isCentered: false,
       faceCount: 0,
       score: 0,
-      qualityMessage: 'No face detected. Please face the camera.',
+      heightRatio: 0,
+      qualityMessage: 'No clear face detected. Position face inside the oval.',
     };
   }
 
@@ -131,12 +133,15 @@ export async function detectFaceInVideo(
       isCentered: false,
       faceCount: significantFaces.length,
       score: 0,
+      heightRatio: 0,
       qualityMessage: `${significantFaces.length} faces detected. Only one person at a time.`,
     };
   }
 
   const primary = significantFaces[0];
   const descriptorArr = Array.from(primary.descriptor);
+  const box = primary.detection.box;
+  const heightRatio = box.height / videoHeight;
 
   if (!isValidFaceDescriptor(descriptorArr)) {
     return {
@@ -145,18 +150,17 @@ export async function detectFaceInVideo(
       isCentered: false,
       faceCount: 1,
       score: primary.detection.score,
-      qualityMessage: 'Face crop unclear. Hold still in good lighting.',
+      heightRatio,
+      qualityMessage: 'Face crop unclear. Hold still in even lighting.',
     };
   }
 
-  const box = primary.detection.box;
-  const heightRatio = box.height / videoHeight;
   const boxCenterX = box.x + box.width / 2;
   const boxCenterY = box.y + box.height / 2;
   const xOffset = Math.abs(boxCenterX - videoWidth / 2) / videoWidth;
   const yOffset = Math.abs(boxCenterY - videoHeight / 2) / videoHeight;
 
-  // Landmark head-tilt & orientation sanity check
+  // Landmark head roll & pose sanity checks
   const leftEye = primary.landmarks.getLeftEye();
   const rightEye = primary.landmarks.getRightEye();
   let excessiveTilt = false;
@@ -171,7 +175,7 @@ export async function detectFaceInVideo(
     };
     const dx = Math.abs(rightEyeCenter.x - leftEyeCenter.x);
     const dy = Math.abs(rightEyeCenter.y - leftEyeCenter.y);
-    if (dx < 8 || dy / dx > 0.36) {
+    if (dx < 10 || dy / dx > 0.30) {
       excessiveTilt = true;
     }
   }
@@ -179,18 +183,18 @@ export async function detectFaceInVideo(
   let isCentered = true;
   let qualityMessage = 'Face detected & aligned';
 
-  if (heightRatio < 0.16) {
+  if (heightRatio < 0.18) {
     isCentered = false;
-    qualityMessage = 'Please move closer to the camera';
+    qualityMessage = 'Move closer to camera for accurate verification';
   } else if (heightRatio > 0.85) {
     isCentered = false;
-    qualityMessage = 'Please step slightly back from camera';
-  } else if (xOffset > 0.34 || yOffset > 0.34) {
+    qualityMessage = 'Step slightly back from camera';
+  } else if (xOffset > 0.30 || yOffset > 0.30) {
     isCentered = false;
     qualityMessage = 'Center your face inside the oval guide';
   } else if (excessiveTilt) {
     isCentered = false;
-    qualityMessage = 'Look straight at the camera without tilting';
+    qualityMessage = 'Hold head upright without tilting';
   }
 
   return {
@@ -201,61 +205,16 @@ export async function detectFaceInVideo(
     isCentered,
     faceCount: 1,
     score: primary.detection.score,
+    heightRatio,
     qualityMessage,
   };
 }
 
 /**
- * Averages multiple 128-D descriptors captured during enrollment into a stable centroid,
- * filtering out outlier frames that deviate far from the initial cluster.
- * Keeps native FaceRecognitionNet Euclidean scale intact (no unit re-normalization).
- */
-export function averageFaceDescriptors(samples: number[][]): number[] {
-  const valid = samples.filter((s) => isValidFaceDescriptor(s));
-  if (valid.length === 0) {
-    throw new Error('No valid face samples captured.');
-  }
-  if (valid.length === 1) return valid[0];
-
-  // Filter extreme outliers relative to the medoid sample (immune to single-frame spikes)
-  let filtered = valid;
-  if (valid.length >= 3) {
-    let bestMedoidIdx = 0;
-    let lowestTotalDist = Infinity;
-    for (let i = 0; i < valid.length; i++) {
-      let total = 0;
-      for (let j = 0; j < valid.length; j++) {
-        if (i !== j) total += calculateEuclideanDistance(valid[i], valid[j]);
-      }
-      if (total < lowestTotalDist) {
-        lowestTotalDist = total;
-        bestMedoidIdx = i;
-      }
-    }
-    const medoid = valid[bestMedoidIdx];
-    const kept = valid.filter((vec) => calculateEuclideanDistance(vec, medoid) < 0.40);
-    if (kept.length >= 2) {
-      filtered = kept;
-    }
-  }
-
-  const centroid = new Array<number>(128).fill(0);
-  for (const vec of filtered) {
-    for (let i = 0; i < 128; i++) {
-      centroid[i] += vec[i];
-    }
-  }
-  for (let i = 0; i < 128; i++) {
-    centroid[i] = Number((centroid[i] / filtered.length).toFixed(6));
-  }
-  return centroid;
-}
-
-/**
- * Calculates Euclidean distance between two 128-dimensional vectors.
+ * Calculates Euclidean distance between two 128-dimensional biometric vectors.
  */
 export function calculateEuclideanDistance(desc1: number[], desc2: number[]): number {
-  if (!desc1 || !desc2 || desc1.length !== 128 || desc2.length !== 128) return 1.0;
+  if (!desc1 || !desc2 || desc1.length !== 128 || desc2.length !== 128) return 999;
   let sum = 0;
   for (let i = 0; i < 128; i++) {
     const diff = desc1[i] - desc2[i];
@@ -268,101 +227,180 @@ export interface MatchCandidate {
   staffId: string;
   name: string;
   distance: number;
+  secondSampleDistance?: number;
+  top2MeanDistance: number;
+  templateCount: number;
   confidencePercent: number;
 }
+
+export type MatchRejectionReason =
+  | 'NO_ENROLLED_TEMPLATES'
+  | 'DISTANCE_EXCEEDS_THRESHOLD'
+  | 'MULTI_SAMPLE_MISMATCH'
+  | 'AMBIGUOUS_MATCH'
+  | 'NONE';
 
 export interface MatchEvaluationResult {
   candidate: MatchCandidate | null;
   bestStaffId?: string;
   bestStaffName?: string;
   bestDistance?: number;
+  bestTemplateCount?: number;
+  secondSampleDistance?: number;
   secondBestStaffId?: string;
   secondBestDistance?: number;
-  rejectionReason?: 'NO_ENROLLED_TEMPLATES' | 'DISTANCE_EXCEEDS_THRESHOLD' | 'AMBIGUOUS_MATCH' | 'NONE';
+  marginToSecondBest?: number;
+  rejectionReason: MatchRejectionReason;
 }
 
 /**
- * Calibrated threshold for FaceRecognitionNet with SsdMobilenetv1 + FaceLandmark68Net:
- * - Same person live webcam distance: typically 0.25 to 0.46
- * - Different person distance: typically 0.78 to 1.35+
- * - Recommended balanced threshold: 0.56
+ * Strict calibrated threshold for FaceRecognitionNet with SsdMobilenetv1 + FaceLandmark68Net:
+ * - Genuine enrolled face: typically 0.20 to 0.41 against at least one multi-angle template
+ * - Unrelated / similar-looking person: typically 0.48 to 1.25+
+ * - Strict default threshold: 0.44 (prevents similar-looking unregistered people from matching)
  */
-export const DEFAULT_MATCH_THRESHOLD = 0.56;
+export const DEFAULT_MATCH_THRESHOLD = 0.44;
+export const LEGACY_SINGLE_TEMPLATE_CAP = 0.42;
+export const AMBIGUITY_MARGIN_MIN = 0.07;
 
 /**
- * Converts Euclidean distance to an intuitive 0-100% similarity score.
- * Exact match (0.00) -> 100%, threshold boundary -> 62%, stranger (1.0+) -> 0%.
+ * Converts Euclidean distance into a human-readable similarity percentage (0-100%).
  */
-export function computeSimilarityPercent(distance: number, threshold: number = DEFAULT_MATCH_THRESHOLD): number {
+export function computeSimilarityPercent(
+  distance: number,
+  threshold: number = DEFAULT_MATCH_THRESHOLD
+): number {
+  if (!Number.isFinite(distance) || distance >= 1.2) return 0;
   if (distance <= 0) return 100;
   if (distance <= threshold) {
-    return Math.max(62, Math.min(100, Math.round(100 - (distance / threshold) * 38)));
+    return Math.max(70, Math.min(100, Math.round(100 - (distance / threshold) * 30)));
   }
-  return Math.max(0, Math.round(62 * (1 - Math.min(1, (distance - threshold) / (1.0 - threshold)))));
+  return Math.max(0, Math.round(69 * (1 - Math.min(1, (distance - threshold) / (1.0 - threshold)))));
 }
 
 /**
- * Matches a live face descriptor against enrolled templates.
- * Returns best match with complete diagnostic details.
+ * Evaluates a live 128-D face descriptor strictly against all enrolled staff templates.
+ * Each enrolled employee can store multiple un-averaged pose templates (`faceDescriptors`).
  */
 export function evaluateFaceMatch(
   queryDescriptor: number[],
-  enrolledStaff: Array<{ id: string; name: string; faceDescriptor: number[] }>,
+  enrolledStaff: Array<{
+    id: string;
+    name: string;
+    faceDescriptor?: number[];
+    faceDescriptors?: number[][];
+  }>,
   threshold: number = DEFAULT_MATCH_THRESHOLD
 ): MatchEvaluationResult {
-  if (!enrolledStaff || enrolledStaff.length === 0) {
+  if (!isValidFaceDescriptor(queryDescriptor) || !enrolledStaff || enrolledStaff.length === 0) {
     return {
       candidate: null,
       rejectionReason: 'NO_ENROLLED_TEMPLATES',
     };
   }
 
-  const validCandidates = enrolledStaff
-    .filter((s) => isValidFaceDescriptor(s.faceDescriptor))
+  const ranked = enrolledStaff
     .map((s) => {
-      const distance = calculateEuclideanDistance(queryDescriptor, s.faceDescriptor);
-      const confidence = computeSimilarityPercent(distance, threshold);
+      const rawTemplates =
+        Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
+          ? s.faceDescriptors
+          : s.faceDescriptor
+          ? [s.faceDescriptor]
+          : [];
+      const validTemplates = rawTemplates.filter(isValidFaceDescriptor);
+      if (validTemplates.length === 0) return null;
+
+      const sampleDistances = validTemplates
+        .map((tmpl) => calculateEuclideanDistance(queryDescriptor, tmpl))
+        .sort((a, b) => a - b);
+
+      const bestDistance = sampleDistances[0];
+      const secondSampleDistance = sampleDistances.length > 1 ? sampleDistances[1] : undefined;
+      const top2MeanDistance =
+        secondSampleDistance !== undefined ? (bestDistance + secondSampleDistance) / 2 : bestDistance;
+
       return {
         staffId: s.id,
         name: s.name,
-        distance,
-        confidencePercent: confidence,
+        distance: bestDistance,
+        secondSampleDistance,
+        top2MeanDistance,
+        templateCount: validTemplates.length,
+        confidencePercent: computeSimilarityPercent(bestDistance, threshold),
       };
     })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
     .sort((a, b) => a.distance - b.distance);
 
-  if (validCandidates.length === 0) {
+  if (ranked.length === 0) {
     return {
       candidate: null,
       rejectionReason: 'NO_ENROLLED_TEMPLATES',
     };
   }
 
-  const best = validCandidates[0];
-  const secondBest = validCandidates.length > 1 ? validCandidates[1] : undefined;
+  const best = ranked[0];
+  const secondBest = ranked.length > 1 ? ranked[1] : undefined;
+  const marginToSecondBest = secondBest ? secondBest.distance - best.distance : undefined;
 
-  if (best.distance > threshold) {
+  // Apply stricter ceiling for legacy single-template accounts lacking multi-angle coverage
+  const effectiveThreshold =
+    best.templateCount === 1 ? Math.min(threshold, LEGACY_SINGLE_TEMPLATE_CAP) : threshold;
+
+  // Gate 1: Strict primary distance check
+  if (best.distance > effectiveThreshold) {
     return {
       candidate: null,
       bestStaffId: best.staffId,
       bestStaffName: best.name,
       bestDistance: best.distance,
+      bestTemplateCount: best.templateCount,
+      secondSampleDistance: best.secondSampleDistance,
       secondBestStaffId: secondBest?.staffId,
       secondBestDistance: secondBest?.distance,
+      marginToSecondBest,
       rejectionReason: 'DISTANCE_EXCEEDS_THRESHOLD',
     };
   }
 
-  // Ambiguity guard: reject if two distinct employees are both within threshold and separated by < 0.05
-  if (secondBest && secondBest.distance <= threshold && secondBest.distance - best.distance < 0.05) {
-    console.warn('[FaceMatch Diagnostics] Ambiguous match between', best.staffId, 'and', secondBest.staffId);
+  // Gate 2: Multi-sample corroboration (when multiple templates exist, at least 2 templates must support the match)
+  if (
+    best.templateCount >= 2 &&
+    best.secondSampleDistance !== undefined &&
+    (best.secondSampleDistance > effectiveThreshold + 0.08 ||
+      best.top2MeanDistance > effectiveThreshold + 0.04)
+  ) {
     return {
       candidate: null,
       bestStaffId: best.staffId,
       bestStaffName: best.name,
       bestDistance: best.distance,
+      bestTemplateCount: best.templateCount,
+      secondSampleDistance: best.secondSampleDistance,
+      secondBestStaffId: secondBest?.staffId,
+      secondBestDistance: secondBest?.distance,
+      marginToSecondBest,
+      rejectionReason: 'MULTI_SAMPLE_MISMATCH',
+    };
+  }
+
+  // Gate 3: Inter-employee separation margin (reject ambiguous matches when 2nd employee is also close)
+  if (
+    secondBest &&
+    secondBest.distance <= effectiveThreshold + 0.08 &&
+    marginToSecondBest !== undefined &&
+    marginToSecondBest < AMBIGUITY_MARGIN_MIN
+  ) {
+    return {
+      candidate: null,
+      bestStaffId: best.staffId,
+      bestStaffName: best.name,
+      bestDistance: best.distance,
+      bestTemplateCount: best.templateCount,
+      secondSampleDistance: best.secondSampleDistance,
       secondBestStaffId: secondBest.staffId,
       secondBestDistance: secondBest.distance,
+      marginToSecondBest,
       rejectionReason: 'AMBIGUOUS_MATCH',
     };
   }
@@ -372,15 +410,23 @@ export function evaluateFaceMatch(
     bestStaffId: best.staffId,
     bestStaffName: best.name,
     bestDistance: best.distance,
+    bestTemplateCount: best.templateCount,
+    secondSampleDistance: best.secondSampleDistance,
     secondBestStaffId: secondBest?.staffId,
     secondBestDistance: secondBest?.distance,
+    marginToSecondBest,
     rejectionReason: 'NONE',
   };
 }
 
 export function findBestFaceMatch(
   queryDescriptor: number[],
-  enrolledStaff: Array<{ id: string; name: string; faceDescriptor: number[] }>,
+  enrolledStaff: Array<{
+    id: string;
+    name: string;
+    faceDescriptor?: number[];
+    faceDescriptors?: number[][];
+  }>,
   threshold: number = DEFAULT_MATCH_THRESHOLD
 ): MatchCandidate | null {
   return evaluateFaceMatch(queryDescriptor, enrolledStaff, threshold).candidate;

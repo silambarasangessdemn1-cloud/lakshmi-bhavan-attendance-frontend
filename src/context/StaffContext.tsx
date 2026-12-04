@@ -53,7 +53,10 @@ interface StaffContextType {
     action?: 'auto' | 'check-in' | 'check-out',
     overrideStatus?: boolean
   ) => Promise<FaceMarkResult>;
-  enrollStaffFace: (staffId: string, descriptor: number[]) => Promise<{ success: boolean; message?: string }>;
+  enrollStaffFace: (
+    staffId: string,
+    descriptors: number[] | number[][]
+  ) => Promise<{ success: boolean; message?: string }>;
   deleteStaffFace: (staffId: string) => Promise<{ success: boolean; message?: string }>;
   getAttendanceForStaffAndMonth: (staffId: string, month: string) => AttendanceRecord[];
   getAttendanceForDate: (date: string) => AttendanceRecord[];
@@ -493,14 +496,26 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const enrollStaffFace = async (
     staffId: string,
-    descriptor: number[]
+    descriptorsInput: number[] | number[][]
   ): Promise<{ success: boolean; message?: string }> => {
     try {
-      await api.enrollStaffFace(staffId, descriptor);
+      const descriptors: number[][] = Array.isArray(descriptorsInput[0])
+        ? (descriptorsInput as number[][])
+        : [descriptorsInput as number[]];
+
+      await api.enrollStaffFace(staffId, descriptors);
       setStaff((prev) =>
-        prev.map((s) => (s.id === staffId ? { ...s, faceEnrolled: true, faceDescriptor: descriptor } : s))
+        prev.map((s) =>
+          s.id === staffId
+            ? { ...s, faceEnrolled: true, faceDescriptor: descriptors[0], faceDescriptors: descriptors }
+            : s
+        )
       );
-      showToast('Face enrolled successfully', 'success', 'Face Registration');
+      showToast(
+        `Face enrolled successfully (${descriptors.length} template${descriptors.length > 1 ? 's' : ''})`,
+        'success',
+        'Face Registration'
+      );
       return { success: true };
     } catch (err: any) {
       showToast(err.message || 'Failed to enroll face', 'error', 'Face Registration');
@@ -512,7 +527,11 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       await api.deleteStaffFace(staffId);
       setStaff((prev) =>
-        prev.map((s) => (s.id === staffId ? { ...s, faceEnrolled: false, faceDescriptor: undefined } : s))
+        prev.map((s) =>
+          s.id === staffId
+            ? { ...s, faceEnrolled: false, faceDescriptor: undefined, faceDescriptors: undefined }
+            : s
+        )
       );
       showToast('Face registration removed', 'info', 'Face Registration');
       return { success: true };

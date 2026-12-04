@@ -78,9 +78,10 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   // Branch filter state (defaults to active branch from context, or 'all')
   const [selectedBranchId, setSelectedBranchId] = useState<string>(activeBranchId || 'all');
 
-  // Configuration - default calibrated threshold 0.58
+  // Configuration - strict calibrated threshold 0.44
   const [threshold, setThreshold] = useState<number>(DEFAULT_MATCH_THRESHOLD);
   const [attendanceAction, setAttendanceAction] = useState<'auto' | 'check-in' | 'check-out'>('auto');
+  const [autoRecord, setAutoRecord] = useState<boolean>(true);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
 
   // States
@@ -114,16 +115,17 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const animFrameRef = useRef<number | null>(null);
   const resumeTimerRef = useRef<number | null>(null);
-  const matchHistoryRef = useRef<{ staffId: string; count: number }>({ staffId: '', count: 0 });
+  const matchHistoryRef = useRef<{ staffId: string; distances: number[] }>({ staffId: '', distances: [] });
   const isPausedRef = useRef<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
   const isComponentMounted = useRef<boolean>(true);
   const lastLogTimeRef = useRef<number>(0);
 
-  // Live mutable refs to eliminate stale closure traps inside requestAnimationFrame
+  // Live mutable refs to eliminate stale closure traps inside scanning timer
   const enrolledRosterRef = useRef<EnrolledFaceStaff[]>([]);
   const isLoadingRosterRef = useRef<boolean>(true);
   const thresholdRef = useRef<number>(threshold);
+  const autoRecordRef = useRef<boolean>(autoRecord);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const attendanceActionRef = useRef<'auto' | 'check-in' | 'check-out'>(attendanceAction);
   const recordFaceAttendanceRef = useRef(recordFaceAttendance);
@@ -139,6 +141,10 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   useEffect(() => {
     thresholdRef.current = threshold;
   }, [threshold]);
+
+  useEffect(() => {
+    autoRecordRef.current = autoRecord;
+  }, [autoRecord]);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
@@ -210,7 +216,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       setConflictPrompt(null);
       setMatchedCandidate(null);
       setCandidateStaff(null);
-      matchHistoryRef.current = { staffId: '', count: 0 };
+      matchHistoryRef.current = { staffId: '', distances: [] };
 
       // Initialize branch selection from active branch
       const initialBranch = activeBranchId || 'all';
@@ -233,7 +239,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       resumeTimerRef.current = null;
     }
     setSelectedBranchId(newBranchId);
-    matchHistoryRef.current = { staffId: '', count: 0 };
+    matchHistoryRef.current = { staffId: '', distances: [] };
     isPausedRef.current = false;
     setResultMessage(null);
     setConflictPrompt(null);
@@ -303,7 +309,9 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     };
   }, [isOpen, stopCamera]);
 
-  // Continuous throttled scanning loop (~7-8 inferences/sec so video renders smoothly)
+  // Continuous throttled scanning loop (~6-7 inferences/sec with strict 4-frame verification)
+  const REQUIRED_CONSECUTIVE_FRAMES = 4;
+
   const startScanningLoop = () => {
     const loop = async () => {
       if (
@@ -316,7 +324,6 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         return;
       }
 
-      // If paused (e.g. during confirmation or result display)
       if (isPausedRef.current) {
         animFrameRef.current = window.setTimeout(loop, 180);
         return;
@@ -326,14 +333,14 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         const detection = await detectFaceInVideo(videoRef.current);
 
         if (detection.status === 'MULTIPLE_FACES') {
-          matchHistoryRef.current = { staffId: '', count: 0 };
+          matchHistoryRef.current = { staffId: '', distances: [] };
           setDetectionFeedback(detection.qualityMessage);
           animFrameRef.current = window.setTimeout(loop, 150);
           return;
         }
 
         if (detection.status !== 'OK' || detection.descriptor.length !== 128) {
-          matchHistoryRef.current = { staffId: '', count: 0 };
+          matchHistoryRef.current = { staffId: '', distances: [] };
           setDetectionFeedback(
             detection.status === 'LOW_QUALITY' ? detection.qualityMessage : 'Scanning for face...'
           );
@@ -341,7 +348,14 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           return;
         }
 
-        // Check if roster is loading
+        // Strict scan quality & centering gate: never match off-center, tilted, or distant faces
+        if (!detection.isCentered || detection.score < 0.60) {
+          matchHistoryRef.current = { staffId: '', distances: [] };
+          setDetectionFeedback(detection.qualityMessage);
+          animFrameRef.current = window.setTimeout(loop, 140);
+          return;
+        }
+
         if (isLoadingRosterRef.current) {
           setDetectionFeedback('Loading enrolled face templates...');
           animFrameRef.current = window.setTimeout(loop, 140);
@@ -350,14 +364,12 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
         const currentRoster = enrolledRosterRef.current;
 
-        // Check if roster has any templates
         if (currentRoster.length === 0) {
           setDetectionFeedback('No enrolled faces in selected branch');
           animFrameRef.current = window.setTimeout(loop, 180);
           return;
         }
 
-        // Evaluate face match against current roster using live threshold ref
         const currentThreshold = thresholdRef.current;
         const evaluation: MatchEvaluationResult = evaluateFaceMatch(
           detection.descriptor,
@@ -365,77 +377,116 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           currentThreshold
         );
 
-        // Throttle console diagnostics to once every 750ms to keep console clean
         const now = Date.now();
         if (now - lastLogTimeRef.current > 750) {
           lastLogTimeRef.current = now;
           console.log('[FaceScan Diagnostics]', {
             webcamDetection: true,
             score: Number(detection.score.toFixed(3)),
+            heightRatio: Number(detection.heightRatio.toFixed(3)),
+            isCentered: detection.isCentered,
             descriptorLength: detection.descriptor.length,
             templatesCount: currentRoster.length,
-            availableStaffIds: currentRoster.map((s) => s.id),
             threshold: currentThreshold,
             bestStaffId: evaluation.bestStaffId || 'none',
             bestDistance: evaluation.bestDistance !== undefined ? Number(evaluation.bestDistance.toFixed(4)) : 'N/A',
+            secondSampleDistance:
+              evaluation.secondSampleDistance !== undefined
+                ? Number(evaluation.secondSampleDistance.toFixed(4))
+                : 'N/A',
+            secondBestStaffId: evaluation.secondBestStaffId || 'none',
+            secondBestDistance:
+              evaluation.secondBestDistance !== undefined
+                ? Number(evaluation.secondBestDistance.toFixed(4))
+                : 'N/A',
+            marginToSecondBest:
+              evaluation.marginToSecondBest !== undefined
+                ? Number(evaluation.marginToSecondBest.toFixed(4))
+                : 'N/A',
             rejectionReason: evaluation.rejectionReason,
-            matchedCandidate: evaluation.candidate?.staffId || null,
+            streakCount: matchHistoryRef.current.distances.length,
           });
         }
 
         if (evaluation.candidate) {
           const match = evaluation.candidate;
 
-          // Stability rule:
-          // - Ultra-high confidence (< 0.44): accept immediately
-          // - Normal match (0.44 to threshold): require 2 consecutive matching frames
-          const isHighConfidence = match.distance < 0.44;
-
           if (matchHistoryRef.current.staffId === match.staffId) {
-            matchHistoryRef.current.count += 1;
+            matchHistoryRef.current.distances.push(match.distance);
           } else {
-            matchHistoryRef.current = { staffId: match.staffId, count: 1 };
+            // Identity changed — strict reset
+            matchHistoryRef.current = { staffId: match.staffId, distances: [match.distance] };
           }
 
-          setDetectionFeedback(`Matching ${match.name} (${match.confidencePercent}% confidence, dist: ${match.distance.toFixed(2)})...`);
+          const streak = matchHistoryRef.current.distances.length;
+          setDetectionFeedback(
+            `Verifying ${match.name} (${streak}/${REQUIRED_CONSECUTIVE_FRAMES} · dist: ${match.distance.toFixed(2)})...`
+          );
 
-          if (isHighConfidence || matchHistoryRef.current.count >= 2) {
-            console.log('[FaceAttendance Diagnostics] ✅ Face Match Accepted (Auto-Recording):', {
-              staffId: match.staffId,
-              name: match.name,
-              distance: match.distance.toFixed(4),
-              confidencePercent: match.confidencePercent,
-            });
+          if (streak >= REQUIRED_CONSECUTIVE_FRAMES) {
+            const distances = matchHistoryRef.current.distances;
+            const meanDist = distances.reduce((a, b) => a + b, 0) / distances.length;
+            const spread = Math.max(...distances) - Math.min(...distances);
 
-            const foundStaff = currentRoster.find((s) => s.id === match.staffId) || null;
-            isPausedRef.current = true; // Pause loop immediately to prevent duplicate triggers
-            setMatchedCandidate(match);
-            setCandidateStaff(foundStaff);
-            setDetectionFeedback(`Matched ${match.name} — Recording attendance...`);
-            void submitFaceAttendanceRef.current(match, false);
+            // Stability check across all 4 frames
+            if (meanDist > currentThreshold || spread > 0.12) {
+              console.warn('[FaceAttendance Diagnostics] ⚠️ Unstable frame match rejected:', {
+                staffId: match.staffId,
+                meanDist: Number(meanDist.toFixed(4)),
+                spread: Number(spread.toFixed(4)),
+              });
+              matchHistoryRef.current = { staffId: '', distances: [] };
+              setDetectionFeedback('No Face Match — Unstable scan, hold still');
+            } else {
+              const verifiedMatch: MatchCandidate = {
+                ...match,
+                distance: meanDist,
+              };
+
+              console.log('[FaceAttendance Diagnostics] ✅ 4-Frame Biometric Match Verified:', {
+                staffId: verifiedMatch.staffId,
+                name: verifiedMatch.name,
+                meanDistance: Number(meanDist.toFixed(4)),
+                spread: Number(spread.toFixed(4)),
+                confidencePercent: verifiedMatch.confidencePercent,
+              });
+
+              const foundStaff = currentRoster.find((s) => s.id === verifiedMatch.staffId) || null;
+              isPausedRef.current = true;
+              setMatchedCandidate(verifiedMatch);
+              setCandidateStaff(foundStaff);
+
+              if (autoRecordRef.current) {
+                setDetectionFeedback(`Verified ${verifiedMatch.name} — Recording attendance...`);
+                void submitFaceAttendanceRef.current(verifiedMatch, false);
+              } else {
+                setDetectionFeedback(`Verified ${verifiedMatch.name} — Confirm below`);
+                if (soundEnabledRef.current) playChime(true);
+              }
+            }
           }
         } else {
-          // Provide clear live feedback
+          // Strict rejection: reset consecutive counter immediately on ANY non-match frame
+          matchHistoryRef.current = { staffId: '', distances: [] };
+
           if (evaluation.rejectionReason === 'AMBIGUOUS_MATCH') {
-            setDetectionFeedback('Ambiguous match — look straight at camera in even lighting');
-          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.72) {
+            setDetectionFeedback('No Face Match — Ambiguous match rejected');
+          } else if (evaluation.rejectionReason === 'MULTI_SAMPLE_MISMATCH') {
+            setDetectionFeedback('No Face Match — Does not consistently match employee profile');
+          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.65) {
             setDetectionFeedback(
-              `Face detected (Closest: ${evaluation.bestStaffName || evaluation.bestStaffId}, dist: ${evaluation.bestDistance.toFixed(2)} vs max: ${currentThreshold})`
+              `No Face Match (dist: ${evaluation.bestDistance.toFixed(2)} > max: ${currentThreshold})`
             );
           } else {
-            setDetectionFeedback('Face detected — not recognized in this branch');
-          }
-
-          if (matchHistoryRef.current.count > 0) {
-            matchHistoryRef.current.count -= 1;
+            setDetectionFeedback('No Face Match — Face not registered');
           }
         }
       } catch {
-        // Skip frame on transient read error
+        matchHistoryRef.current = { staffId: '', distances: [] };
       }
 
       if (isComponentMounted.current && streamRef.current) {
-        animFrameRef.current = window.setTimeout(loop, 120);
+        animFrameRef.current = window.setTimeout(loop, 140);
       }
     };
 
@@ -513,7 +564,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       resumeTimerRef.current = window.setTimeout(() => {
         if (isComponentMounted.current) {
           setResultMessage(null);
-          matchHistoryRef.current = { staffId: '', count: 0 };
+          matchHistoryRef.current = { staffId: '', distances: [] };
           isPausedRef.current = false;
         }
       }, 3000);
@@ -522,7 +573,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       showToastRef.current(err.message || 'Network error recording attendance', 'error');
       if (soundEnabledRef.current) playChime(false);
       isPausedRef.current = false;
-      matchHistoryRef.current = { staffId: '', count: 0 };
+      matchHistoryRef.current = { staffId: '', distances: [] };
       setMatchedCandidate(null);
       setCandidateStaff(null);
     } finally {
@@ -547,7 +598,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     setMatchedCandidate(null);
     setCandidateStaff(null);
     setConflictPrompt(null);
-    matchHistoryRef.current = { staffId: '', count: 0 };
+    matchHistoryRef.current = { staffId: '', distances: [] };
     isPausedRef.current = false;
   };
 
@@ -667,17 +718,39 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="text-slate-500 font-semibold text-[11px]">Match Sensitivity:</span>
-            <select
-              value={threshold}
-              onChange={(e) => setThreshold(Number(e.target.value))}
-              className="bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-xs text-slate-700 font-mono shadow-2xs focus:outline-hidden cursor-pointer"
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setAutoRecord((prev) => !prev)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                autoRecord
+                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+              title={
+                autoRecord
+                  ? 'Auto-records attendance after 4 stable matching frames'
+                  : 'Requires manual confirmation button before recording'
+              }
             >
-              <option value={0.48}>Strict (0.48)</option>
-              <option value={0.56}>Balanced (0.56 - Recommended)</option>
-              <option value={0.62}>Lenient (0.62)</option>
-            </select>
+              {autoRecord ? 'Auto-Mark: ON' : 'Confirm First'}
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500 font-semibold text-[11px]">Sensitivity:</span>
+              <select
+                value={threshold}
+                onChange={(e) => {
+                  setThreshold(Number(e.target.value));
+                  matchHistoryRef.current = { staffId: '', distances: [] };
+                }}
+                className="bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-xs text-slate-700 font-mono shadow-2xs focus:outline-hidden cursor-pointer"
+              >
+                <option value={0.39}>Ultra Strict (0.39)</option>
+                <option value={0.44}>Strict Balanced (0.44 - Recommended)</option>
+                <option value={0.48}>Standard (0.48)</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -748,16 +821,16 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             </div>
           )}
 
-          {/* Candidate Matched Auto-Recording Panel */}
+          {/* Candidate Matched Confirmation / Auto-Recording Panel */}
           {matchedCandidate && candidateStaff && !conflictPrompt && !resultMessage && (
             <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-teal-50 to-white border-2 border-emerald-400/80 rounded-2xl shadow-md space-y-3 animate-in fade-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100/90 px-2.5 py-0.5 rounded-full border border-emerald-200 inline-flex items-center gap-1">
                   <Sparkles className="w-3 h-3 text-emerald-600" />
-                  <span>Face Matched ({matchedCandidate.confidencePercent}% Confidence)</span>
+                  <span>4-Frame Verified ({matchedCandidate.confidencePercent}% Similarity)</span>
                 </span>
                 <span className="text-xs font-mono text-slate-500">
-                  dist: {matchedCandidate.distance.toFixed(3)}
+                  mean dist: {matchedCandidate.distance.toFixed(3)}
                 </span>
               </div>
 
@@ -772,11 +845,33 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shrink-0 shadow-xs">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Recording Attendance...</span>
-                </div>
+                {autoRecord || isProcessing ? (
+                  <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shrink-0 shadow-xs">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Recording Attendance...</span>
+                  </div>
+                ) : null}
               </div>
+
+              {!autoRecord && !isProcessing && (
+                <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-emerald-100">
+                  <button
+                    type="button"
+                    onClick={handleCancelMatch}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
+                  >
+                    Not Them (Cancel)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmAttendance(false)}
+                    className="px-5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Confirm &amp; Record Attendance</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

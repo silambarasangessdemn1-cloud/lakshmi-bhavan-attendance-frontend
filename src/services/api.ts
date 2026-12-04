@@ -249,12 +249,22 @@ export const api = {
     return res.data || [];
   },
 
-  enrollStaffFace: async (id: string, descriptor: number[]): Promise<{ id: string; faceEnrolled: boolean }> => {
-    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean }>>(
+  enrollStaffFace: async (
+    id: string,
+    descriptorsInput: number[] | number[][]
+  ): Promise<{ id: string; faceEnrolled: boolean; templateCount?: number }> => {
+    const descriptors: number[][] = Array.isArray(descriptorsInput[0])
+      ? (descriptorsInput as number[][])
+      : [descriptorsInput as number[]];
+
+    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean; templateCount?: number }>>(
       `/staff/${encodeURIComponent(id)}/enroll-face`,
       {
         method: 'POST',
-        body: JSON.stringify({ descriptor }),
+        body: JSON.stringify({
+          descriptor: descriptors[0],
+          descriptors,
+        }),
       }
     );
     return res.data!;

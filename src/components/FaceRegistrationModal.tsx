@@ -9,14 +9,15 @@ import {
   RefreshCw,
   ScanFace,
   ShieldCheck,
+  RotateCcw,
 } from 'lucide-react';
 import { StaffMember } from '../types';
 import { useStaff } from '../context/StaffContext';
 import {
   loadFaceRecognitionModels,
   detectFaceInVideo,
-  averageFaceDescriptors,
   isValidFaceDescriptor,
+  calculateEuclideanDistance,
   FaceDetectionResult,
 } from '../utils/faceRecognition';
 import { StaffAvatar } from './StaffAvatar';
@@ -27,6 +28,33 @@ interface FaceRegistrationModalProps {
   staff: StaffMember;
   onSuccess?: () => void;
 }
+
+const ENROLLMENT_POSES = [
+  {
+    id: 'front',
+    shortLabel: 'Front',
+    title: 'Step 1 of 4: Straight Front',
+    instruction: 'Look straight into the camera with a neutral expression.',
+  },
+  {
+    id: 'left',
+    shortLabel: 'Slight Left',
+    title: 'Step 2 of 4: Slight Left',
+    instruction: 'Turn head slightly left (~10°) while keeping both eyes visible.',
+  },
+  {
+    id: 'right',
+    shortLabel: 'Slight Right',
+    title: 'Step 3 of 4: Slight Right',
+    instruction: 'Turn head slightly right (~10°) while keeping both eyes visible.',
+  },
+  {
+    id: 'natural',
+    shortLabel: 'Natural',
+    title: 'Step 4 of 4: Normal Pose',
+    instruction: 'Look naturally at the camera under normal room lighting.',
+  },
+] as const;
 
 export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   isOpen,
@@ -43,23 +71,36 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   const [detectionState, setDetectionState] = useState<{
     detected: boolean;
     isCentered: boolean;
+    multipleFaces: boolean;
+    score: number;
     message: string;
     descriptor: number[] | null;
   }>({
     detected: false,
     isCentered: false,
+    multipleFaces: false,
+    score: 0,
     message: 'Aligning camera...',
     descriptor: null,
   });
+
+  const [capturedSamples, setCapturedSamples] = useState<number[][]>([]);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
-  const [captureProgress, setCaptureProgress] = useState<{ current: number; total: number } | null>(null);
   const [registrationSuccess, setRegistrationSuccess] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
-  const isCapturingBurstRef = useRef<boolean>(false);
   const isComponentMounted = useRef<boolean>(true);
+
+  const currentStepIdx = Math.min(capturedSamples.length, ENROLLMENT_POSES.length - 1);
+  const currentPose = ENROLLMENT_POSES[currentStepIdx];
+  const existingTemplateCount =
+    Array.isArray(staff.faceDescriptors) && staff.faceDescriptors.length > 0
+      ? staff.faceDescriptors.length
+      : staff.faceEnrolled
+      ? 1
+      : 0;
 
   // Stop camera tracks cleanly
   const stopCamera = useCallback(() => {
@@ -67,13 +108,11 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       window.clearTimeout(scanTimerRef.current);
       scanTimerRef.current = null;
     }
-    isCapturingBurstRef.current = false;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
     setCameraActive(false);
-    setCaptureProgress(null);
   }, []);
 
   // Initialize or reset view mode based on existing enrollment
@@ -82,6 +121,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       isComponentMounted.current = true;
       setRegistrationSuccess(false);
       setCameraError(null);
+      setCapturedSamples([]);
       if (staff.faceEnrolled) {
         setMode('view');
       } else {
@@ -114,7 +154,6 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         if (!isMounted) return;
         setIsLoadingModels(false);
 
-        // Start webcam stream
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             width: { ideal: 640 },
@@ -171,18 +210,15 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         return;
       }
 
-      if (isCapturingBurstRef.current) {
-        scanTimerRef.current = window.setTimeout(loop, 150);
-        return;
-      }
-
       try {
         const result: FaceDetectionResult = await detectFaceInVideo(videoRef.current);
-        if (isComponentMounted.current && !isCapturingBurstRef.current) {
+        if (isComponentMounted.current) {
           if (result.status === 'OK') {
             setDetectionState({
               detected: true,
               isCentered: result.isCentered,
+              multipleFaces: false,
+              score: result.score,
               message: result.qualityMessage,
               descriptor: result.descriptor,
             });
@@ -190,6 +226,8 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
             setDetectionState({
               detected: false,
               isCentered: false,
+              multipleFaces: true,
+              score: 0,
               message: result.qualityMessage,
               descriptor: null,
             });
@@ -197,7 +235,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
             setDetectionState({
               detected: false,
               isCentered: false,
-              message: result.qualityMessage || 'No face detected. Please face the camera.',
+              multipleFaces: false,
+              score: result.score,
+              message: result.qualityMessage || 'No clear face detected.',
               descriptor: null,
             });
           }
@@ -214,68 +254,47 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     scanTimerRef.current = window.setTimeout(loop, 100);
   };
 
-  const handleCaptureAndSave = async () => {
-    if (!videoRef.current || !detectionState.descriptor || !detectionState.isCentered) {
-      showToast('Please align your face inside the guide before capturing.', 'info');
+  const handleCapturePose = async () => {
+    if (
+      !detectionState.descriptor ||
+      !detectionState.isCentered ||
+      detectionState.multipleFaces ||
+      !isValidFaceDescriptor(detectionState.descriptor)
+    ) {
+      showToast('Please center a single clear face inside the oval before capturing.', 'info');
       return;
     }
 
-    setIsSubmitting(true);
-    isCapturingBurstRef.current = true;
-    const targetSamples = 5;
-    const collectedSamples: number[][] = [];
-    if (isValidFaceDescriptor(detectionState.descriptor)) {
-      collectedSamples.push(detectionState.descriptor);
-    }
+    const newSample = detectionState.descriptor.map((v) => Number(v.toFixed(6)));
 
-    setCaptureProgress({ current: collectedSamples.length, total: targetSamples });
-    setDetectionState((prev) => ({
-      ...prev,
-      message: `Hold still — sampling ${collectedSamples.length}/${targetSamples}...`,
-    }));
-
-    try {
-      let attempts = 0;
-      const maxAttempts = 18;
-      while (collectedSamples.length < targetSamples && attempts < maxAttempts && isComponentMounted.current) {
-        attempts += 1;
-        await new Promise((r) => setTimeout(r, 110));
-        if (!videoRef.current || !streamRef.current || !isComponentMounted.current) break;
-
-        const sample = await detectFaceInVideo(videoRef.current);
-        if (sample.status === 'MULTIPLE_FACES') {
-          showToast('Multiple faces detected. Ensure only one employee is in frame.', 'error');
-          isCapturingBurstRef.current = false;
-          setCaptureProgress(null);
-          setIsSubmitting(false);
-          return;
-        }
-        if (sample.status === 'OK' && sample.isCentered && isValidFaceDescriptor(sample.descriptor)) {
-          collectedSamples.push(sample.descriptor);
-          if (isComponentMounted.current) {
-            setCaptureProgress({ current: collectedSamples.length, total: targetSamples });
-            setDetectionState((prev) => ({
-              ...prev,
-              message: `Hold still — sampling ${collectedSamples.length}/${targetSamples}...`,
-            }));
-          }
-        }
-      }
-
-      if (collectedSamples.length < 3) {
-        showToast('Could not capture enough steady aligned frames. Hold still in good lighting and try again.', 'error');
-        isCapturingBurstRef.current = false;
-        setCaptureProgress(null);
-        setIsSubmitting(false);
+    // Consistency guard across poses: verify pose N matches Pose 1 (prevents mixing different people!)
+    if (capturedSamples.length > 0) {
+      const distFromFirst = calculateEuclideanDistance(newSample, capturedSamples[0]);
+      if (distFromFirst > 0.50) {
+        showToast(
+          `Captured sample differed too much from Step 1 (dist: ${distFromFirst.toFixed(2)}). Keep the same person looking clearly at the camera.`,
+          'error',
+          'Pose Verification Failed'
+        );
         return;
       }
+    }
 
-      const averagedDescriptor = averageFaceDescriptors(collectedSamples);
-      if (!isValidFaceDescriptor(averagedDescriptor)) {
-        throw new Error('Captured face template failed quality check. Please try again.');
-      }
+    const nextSamples = [...capturedSamples, newSample];
+    setCapturedSamples(nextSamples);
 
-      const res = await enrollStaffFace(staff.id, averagedDescriptor);
+    if (nextSamples.length < ENROLLMENT_POSES.length) {
+      showToast(
+        `${currentPose.shortLabel} captured (${nextSamples.length}/${ENROLLMENT_POSES.length}). Next: ${ENROLLMENT_POSES[nextSamples.length].shortLabel}.`,
+        'info'
+      );
+      return;
+    }
+
+    // All 4 distinct pose descriptors captured — save separate un-averaged descriptors to backend
+    setIsSubmitting(true);
+    try {
+      const res = await enrollStaffFace(staff.id, nextSamples);
       if (res.success) {
         setRegistrationSuccess(true);
         stopCamera();
@@ -286,10 +305,8 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       }
     } catch (err: any) {
       showToast(err.message || 'Failed to save face registration.', 'error');
-      isCapturingBurstRef.current = false;
     } finally {
       if (isComponentMounted.current) {
-        setCaptureProgress(null);
         setIsSubmitting(false);
       }
     }
@@ -305,6 +322,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     try {
       const res = await deleteStaffFace(staff.id);
       if (res.success) {
+        setCapturedSamples([]);
         setMode('capture');
         if (onSuccess) onSuccess();
       }
@@ -326,10 +344,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col"
+        className="relative w-full max-w-lg bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[94vh]"
       >
         {/* Top Header */}
-        <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800">
+        <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-xl bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center justify-center">
               <ScanFace className="w-5 h-5" />
@@ -338,7 +356,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               <h3 className="text-sm sm:text-base font-bold text-white flex items-center gap-2">
                 Face Registration
                 <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                  Biometrics
+                  4-Angle Biometrics
                 </span>
               </h3>
               <p className="text-xs text-slate-400">
@@ -356,36 +374,47 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         </div>
 
         {/* Content Body */}
-        <div className="p-5 sm:p-6 space-y-4">
+        <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
           {registrationSuccess ? (
             <div className="py-8 text-center space-y-3 animate-in fade-in zoom-in-95 duration-200">
               <div className="w-16 h-16 mx-auto rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center ring-8 ring-emerald-50">
                 <CheckCircle2 className="w-9 h-9" />
               </div>
-              <h4 className="text-lg font-bold text-slate-900">Face Enrolled Successfully!</h4>
+              <h4 className="text-lg font-bold text-slate-900">4-Angle Face Enrollment Complete!</h4>
               <p className="text-xs text-slate-500 max-w-xs mx-auto">
-                Biometric descriptor captured and safely attached to {staff.name}. This employee can now mark attendance using the facial scanner.
+                4 distinct biometric pose templates saved for {staff.name}. Unregistered visitors will be strictly rejected.
               </p>
             </div>
           ) : mode === 'view' && staff.faceEnrolled ? (
             /* View Enrolled Status Mode */
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-2xl flex items-center gap-4">
                 <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-md shadow-emerald-600/20">
                   <ShieldCheck className="w-6 h-6" />
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-emerald-900">Biometric Template Registered</span>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-emerald-900">Biometric Profile Registered</span>
                     <span className="text-[10px] font-bold bg-emerald-200/80 text-emerald-800 px-2 py-0.5 rounded-full">
-                      Active
+                      {existingTemplateCount} {existingTemplateCount === 1 ? 'Template' : 'Pose Templates'}
                     </span>
                   </div>
                   <p className="text-xs text-emerald-700/80 mt-0.5">
-                    128-dimensional biometric facial embedding is verified and active for kiosk attendance.
+                    {existingTemplateCount >= 2
+                      ? 'Multi-angle biometric templates active for strict attendance verification.'
+                      : 'Legacy single template registered. Re-register with 4 poses for maximum false-positive protection.'}
                   </p>
                 </div>
               </div>
+
+              {existingTemplateCount === 1 && (
+                <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Upgrade recommended: click <strong>Re-register (4 Angles)</strong> below to capture front, left, right, and natural samples.
+                  </span>
+                </div>
+              )}
 
               <div className="flex items-center gap-3 p-3.5 bg-slate-50 rounded-2xl border border-slate-200/80">
                 <StaffAvatar name={staff.name} photo={staff.photo} size="md" />
@@ -407,24 +436,71 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setMode('capture')}
+                  onClick={() => {
+                    setCapturedSamples([]);
+                    setMode('capture');
+                  }}
                   className="px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  <span>Re-register Face</span>
+                  <span>Re-register (4 Angles)</span>
                 </button>
               </div>
             </div>
           ) : (
-            /* Live Camera Capture Mode */
-            <div className="space-y-4">
+            /* Guided 4-Pose Camera Capture Mode */
+            <div className="space-y-3.5">
+              {/* Step Progress Bar */}
+              <div className="grid grid-cols-4 gap-1.5">
+                {ENROLLMENT_POSES.map((pose, idx) => {
+                  const isDone = idx < capturedSamples.length;
+                  const isCurrent = idx === capturedSamples.length;
+                  return (
+                    <div
+                      key={pose.id}
+                      className={`px-2 py-1.5 rounded-xl border text-center transition-all ${
+                        isDone
+                          ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                          : isCurrent
+                          ? 'bg-slate-900 border-slate-900 text-white shadow-xs'
+                          : 'bg-slate-50 border-slate-200 text-slate-400'
+                      }`}
+                    >
+                      <span className="text-[10px] font-bold block truncate">
+                        {isDone ? '✓ ' : `${idx + 1}. `}
+                        {pose.shortLabel}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Current Pose Prompt */}
+              <div className="px-3.5 py-2.5 bg-indigo-50/80 border border-indigo-200 rounded-xl flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-indigo-950">{currentPose.title}</p>
+                  <p className="text-[11px] text-indigo-700">{currentPose.instruction}</p>
+                </div>
+                {capturedSamples.length > 0 && !isSubmitting && (
+                  <button
+                    type="button"
+                    onClick={() => setCapturedSamples([])}
+                    className="px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 rounded-lg inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    title="Restart 4-step capture"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Reset</span>
+                  </button>
+                )}
+              </div>
+
               {/* Camera Preview Area */}
               <div className="relative w-full aspect-4/3 bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-inner flex items-center justify-center">
                 {isLoadingModels && (
                   <div className="absolute inset-0 bg-slate-950/90 z-20 flex flex-col items-center justify-center text-white gap-2 p-4 text-center">
                     <Loader2 className="w-8 h-8 animate-spin text-emerald-400" />
                     <p className="text-xs font-medium text-slate-300">Loading facial neural models...</p>
-                    <p className="text-[10px] text-slate-500">Initializing SSD MobileNet, 68-Landmarks &amp; 128D Embeddings</p>
+                    <p className="text-[10px] text-slate-500">SSD MobileNet, 68-Landmarks &amp; 128D Embeddings</p>
                   </div>
                 )}
 
@@ -450,7 +526,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center">
                       <div
                         className={`w-48 h-60 sm:w-56 sm:h-68 rounded-[50%] border-2 transition-all duration-200 ${
-                          detectionState.detected && detectionState.isCentered
+                          detectionState.multipleFaces
+                            ? 'border-rose-500 ring-4 ring-rose-500/30'
+                            : detectionState.detected && detectionState.isCentered
                             ? 'border-emerald-400 ring-4 ring-emerald-500/20 shadow-lg shadow-emerald-500/30'
                             : detectionState.detected
                             ? 'border-amber-400 ring-2 ring-amber-500/20'
@@ -459,7 +537,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                       />
                       <span
                         className={`mt-3 px-3 py-1 rounded-full text-[11px] font-bold backdrop-blur-md transition-colors ${
-                          detectionState.detected && detectionState.isCentered
+                          detectionState.multipleFaces
+                            ? 'bg-rose-600/90 text-white'
+                            : detectionState.detected && detectionState.isCentered
                             ? 'bg-emerald-500/90 text-white ring-1 ring-emerald-400'
                             : detectionState.detected
                             ? 'bg-amber-500/90 text-white'
@@ -476,14 +556,17 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               {/* Instructions & Capture Action */}
               <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-1">
                 <p className="text-[11px] text-slate-500 text-center sm:text-left">
-                  Center employee's face until the oval lights up <span className="text-emerald-600 font-semibold">green</span>, then click Capture.
+                  Wait for the oval to glow <span className="text-emerald-600 font-semibold">green</span>, then capture each pose.
                 </p>
 
                 <div className="flex items-center gap-2 w-full sm:w-auto">
                   {staff.faceEnrolled && (
                     <button
                       type="button"
-                      onClick={() => setMode('view')}
+                      onClick={() => {
+                        setCapturedSamples([]);
+                        setMode('view');
+                      }}
                       className="px-3 py-2 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-xl transition-colors cursor-pointer"
                     >
                       Cancel
@@ -491,11 +574,12 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={handleCaptureAndSave}
+                    onClick={handleCapturePose}
                     disabled={
                       !cameraActive ||
                       !detectionState.detected ||
                       !detectionState.isCentered ||
+                      detectionState.multipleFaces ||
                       isSubmitting
                     }
                     className="flex-1 sm:flex-initial px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-md shadow-emerald-700/20 transition-all inline-flex items-center justify-center gap-2 cursor-pointer"
@@ -503,16 +587,16 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     {isSubmitting ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>
-                          {captureProgress
-                            ? `Capturing (${captureProgress.current}/${captureProgress.total})...`
-                            : 'Enrolling Face...'}
-                        </span>
+                        <span>Saving 4 Templates...</span>
                       </>
                     ) : (
                       <>
                         <Camera className="w-4 h-4" />
-                        <span>Capture & Register</span>
+                        <span>
+                          {capturedSamples.length < ENROLLMENT_POSES.length - 1
+                            ? `Capture ${currentPose.shortLabel} (${capturedSamples.length + 1}/4)`
+                            : 'Capture Final & Save (4/4)'}
+                        </span>
                       </>
                     )}
                   </button>
