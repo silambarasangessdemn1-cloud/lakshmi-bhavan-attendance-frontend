@@ -97,7 +97,7 @@ export async function detectFaceInVideo(
   }
 
   const options = new faceapi.SsdMobilenetv1Options({
-    minConfidence: 0.60,
+    minConfidence: 0.48,
     maxResults: 5,
   });
 
@@ -109,9 +109,9 @@ export async function detectFaceInVideo(
   const videoWidth = videoElement.videoWidth || 640;
   const videoHeight = videoElement.videoHeight || 480;
 
-  // Filter plausible foreground faces (at least 14% of video height)
+  // Filter plausible foreground faces (at least 11% of video height)
   const significantFaces = results.filter(
-    (r) => r.detection.score >= 0.60 && r.detection.box.height / videoHeight >= 0.14
+    (r) => r.detection.score >= 0.48 && r.detection.box.height / videoHeight >= 0.11
   );
 
   if (significantFaces.length === 0) {
@@ -175,21 +175,21 @@ export async function detectFaceInVideo(
     };
     const dx = Math.abs(rightEyeCenter.x - leftEyeCenter.x);
     const dy = Math.abs(rightEyeCenter.y - leftEyeCenter.y);
-    if (dx < 10 || dy / dx > 0.30) {
+    if (dx < 8 || dy / dx > 0.38) {
       excessiveTilt = true;
     }
   }
 
   let isCentered = true;
-  let qualityMessage = 'Face detected & aligned';
+  let qualityMessage = 'Face detected & ready';
 
-  if (heightRatio < 0.18) {
+  if (heightRatio < 0.13) {
     isCentered = false;
-    qualityMessage = 'Move closer to camera for accurate verification';
-  } else if (heightRatio > 0.85) {
+    qualityMessage = 'Move slightly closer to camera';
+  } else if (heightRatio > 0.88) {
     isCentered = false;
     qualityMessage = 'Step slightly back from camera';
-  } else if (xOffset > 0.30 || yOffset > 0.30) {
+  } else if (xOffset > 0.36 || yOffset > 0.36) {
     isCentered = false;
     qualityMessage = 'Center your face inside the oval guide';
   } else if (excessiveTilt) {

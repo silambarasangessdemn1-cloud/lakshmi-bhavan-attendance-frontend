@@ -64,7 +64,9 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
 }) => {
   const { enrollStaffFace, deleteStaffFace, showToast } = useStaff();
 
-  const [mode, setMode] = useState<'view' | 'capture'>('view');
+  const [mode, setMode] = useState<'view' | 'capture'>(() =>
+    staff.faceEnrolled ? 'view' : 'capture'
+  );
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(true);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -85,6 +87,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   });
 
   const [capturedSamples, setCapturedSamples] = useState<number[][]>([]);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [registrationSuccess, setRegistrationSuccess] = useState<boolean>(false);
 
@@ -92,6 +95,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
   const isComponentMounted = useRef<boolean>(true);
+  const wasOpenRef = useRef<boolean>(false);
 
   const currentStepIdx = Math.min(capturedSamples.length, ENROLLMENT_POSES.length - 1);
   const currentPose = ENROLLMENT_POSES[currentStepIdx];
@@ -115,26 +119,27 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     setCameraActive(false);
   }, []);
 
-  // Initialize or reset view mode based on existing enrollment
+  // Initialize view/capture mode ONLY when the modal opens/closes
   useEffect(() => {
     if (isOpen) {
       isComponentMounted.current = true;
-      setRegistrationSuccess(false);
-      setCameraError(null);
-      setCapturedSamples([]);
-      if (staff.faceEnrolled) {
-        setMode('view');
-      } else {
-        setMode('capture');
+      if (!wasOpenRef.current) {
+        wasOpenRef.current = true;
+        setRegistrationSuccess(false);
+        setCameraError(null);
+        setSubmitError(null);
+        setCapturedSamples([]);
+        setMode(staff.faceEnrolled ? 'view' : 'capture');
       }
     } else {
+      wasOpenRef.current = false;
       stopCamera();
     }
     return () => {
       isComponentMounted.current = false;
       stopCamera();
     };
-  }, [isOpen, staff.faceEnrolled, stopCamera]);
+  }, [isOpen, stopCamera]);
 
   // Start webcam and load models when in capture mode
   useEffect(() => {
@@ -257,30 +262,32 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   const handleCapturePose = async () => {
     if (
       !detectionState.descriptor ||
-      !detectionState.isCentered ||
       detectionState.multipleFaces ||
       !isValidFaceDescriptor(detectionState.descriptor)
     ) {
-      showToast('Please center a single clear face inside the oval before capturing.', 'info');
+      showToast('Ensure a single clear face is visible to the camera before capturing.', 'info');
       return;
     }
 
+    setSubmitError(null);
     const newSample = detectionState.descriptor.map((v) => Number(v.toFixed(6)));
 
-    // Consistency guard across poses: verify pose N matches Pose 1 (prevents mixing different people!)
+    // Consistency guard across poses: reject if completely different person swaps in mid-capture
     if (capturedSamples.length > 0) {
       const distFromFirst = calculateEuclideanDistance(newSample, capturedSamples[0]);
-      if (distFromFirst > 0.50) {
-        showToast(
-          `Captured sample differed too much from Step 1 (dist: ${distFromFirst.toFixed(2)}). Keep the same person looking clearly at the camera.`,
-          'error',
-          'Pose Verification Failed'
-        );
+      if (distFromFirst > 0.62) {
+        const msg = `Captured sample differed too much from Step 1 (dist: ${distFromFirst.toFixed(2)}). Keep the same person looking clearly at the camera.`;
+        setSubmitError(msg);
+        showToast(msg, 'error', 'Pose Verification Failed');
         return;
       }
     }
 
-    const nextSamples = [...capturedSamples, newSample];
+    const nextSamples =
+      capturedSamples.length >= ENROLLMENT_POSES.length
+        ? [...capturedSamples.slice(0, ENROLLMENT_POSES.length - 1), newSample]
+        : [...capturedSamples, newSample];
+
     setCapturedSamples(nextSamples);
 
     if (nextSamples.length < ENROLLMENT_POSES.length) {
@@ -302,9 +309,13 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         setTimeout(() => {
           onClose();
         }, 1600);
+      } else {
+        setSubmitError(res.message || 'Failed to save face registration. Please retry Step 4.');
       }
     } catch (err: any) {
-      showToast(err.message || 'Failed to save face registration.', 'error');
+      const msg = err.message || 'Failed to save face registration.';
+      setSubmitError(msg);
+      showToast(msg, 'error');
     } finally {
       if (isComponentMounted.current) {
         setIsSubmitting(false);
@@ -484,7 +495,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 {capturedSamples.length > 0 && !isSubmitting && (
                   <button
                     type="button"
-                    onClick={() => setCapturedSamples([])}
+                    onClick={() => {
+                      setCapturedSamples([]);
+                      setSubmitError(null);
+                    }}
                     className="px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 rounded-lg inline-flex items-center gap-1 shrink-0 cursor-pointer"
                     title="Restart 4-step capture"
                   >
@@ -493,6 +507,13 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   </button>
                 )}
               </div>
+
+              {submitError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{submitError}</span>
+                </div>
+              )}
 
               {/* Camera Preview Area */}
               <div className="relative w-full aspect-4/3 bg-slate-950 rounded-2xl overflow-hidden border border-slate-800 shadow-inner flex items-center justify-center">
@@ -578,7 +599,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     disabled={
                       !cameraActive ||
                       !detectionState.detected ||
-                      !detectionState.isCentered ||
+                      !detectionState.descriptor ||
                       detectionState.multipleFaces ||
                       isSubmitting
                     }

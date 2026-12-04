@@ -349,7 +349,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         }
 
         // Strict scan quality & centering gate: never match off-center, tilted, or distant faces
-        if (!detection.isCentered || detection.score < 0.60) {
+        if (!detection.isCentered || detection.score < 0.55) {
           matchHistoryRef.current = { staffId: '', distances: [] };
           setDetectionFeedback(detection.qualityMessage);
           animFrameRef.current = window.setTimeout(loop, 140);

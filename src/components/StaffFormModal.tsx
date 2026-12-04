@@ -361,7 +361,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                 JPG, PNG or WEBP up to 10MB. Stored directly on Cloudinary.
               </p>
 
-              {staffToEdit && (
+              {staffToEdit ? (
                 <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-200/80">
                   <button
                     type="button"
@@ -383,6 +383,11 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                     </span>
                   )}
                 </div>
+              ) : (
+                <p className="text-[11px] text-slate-500 mt-1.5 pt-1.5 border-t border-slate-200/70 flex items-center gap-1.5">
+                  <ScanFace className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <span>Save this employee first, then open their profile or Edit to register Face Biometrics.</span>
+                </p>
               )}
             </div>
           </div>
