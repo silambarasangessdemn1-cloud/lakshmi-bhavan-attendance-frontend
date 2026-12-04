@@ -309,8 +309,8 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     };
   }, [isOpen, stopCamera]);
 
-  // Continuous throttled scanning loop (~6-7 inferences/sec with strict 4-frame verification)
-  const REQUIRED_CONSECUTIVE_FRAMES = 4;
+  // Continuous throttled scanning loop (~7 inferences/sec with 3-frame verification)
+  const REQUIRED_CONSECUTIVE_FRAMES = 3;
 
   const startScanningLoop = () => {
     const loop = async () => {
@@ -349,7 +349,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         }
 
         // Strict scan quality & centering gate: never match off-center, tilted, or distant faces
-        if (!detection.isCentered || detection.score < 0.55) {
+        if (!detection.isCentered || detection.score < 0.50) {
           matchHistoryRef.current = { staffId: '', distances: [] };
           setDetectionFeedback(detection.qualityMessage);
           animFrameRef.current = window.setTimeout(loop, 140);
@@ -428,8 +428,8 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             const meanDist = distances.reduce((a, b) => a + b, 0) / distances.length;
             const spread = Math.max(...distances) - Math.min(...distances);
 
-            // Stability check across all 4 frames
-            if (meanDist > currentThreshold || spread > 0.12) {
+            // Stability check across all 3 frames
+            if (meanDist > currentThreshold || spread > 0.14) {
               console.warn('[FaceAttendance Diagnostics] ⚠️ Unstable frame match rejected:', {
                 staffId: match.staffId,
                 meanDist: Number(meanDist.toFixed(4)),
@@ -443,7 +443,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
                 distance: meanDist,
               };
 
-              console.log('[FaceAttendance Diagnostics] ✅ 4-Frame Biometric Match Verified:', {
+              console.log('[FaceAttendance Diagnostics] ✅ 3-Frame Biometric Match Verified:', {
                 staffId: verifiedMatch.staffId,
                 name: verifiedMatch.name,
                 meanDistance: Number(meanDist.toFixed(4)),
@@ -470,12 +470,16 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           matchHistoryRef.current = { staffId: '', distances: [] };
 
           if (evaluation.rejectionReason === 'AMBIGUOUS_MATCH') {
-            setDetectionFeedback('No Face Match — Ambiguous match rejected');
-          } else if (evaluation.rejectionReason === 'MULTI_SAMPLE_MISMATCH') {
-            setDetectionFeedback('No Face Match — Does not consistently match employee profile');
-          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.65) {
             setDetectionFeedback(
-              `No Face Match (dist: ${evaluation.bestDistance.toFixed(2)} > max: ${currentThreshold})`
+              `No Face Match — Ambiguous (${evaluation.bestStaffName} vs ${evaluation.secondBestStaffId})`
+            );
+          } else if (evaluation.rejectionReason === 'MULTI_SAMPLE_MISMATCH') {
+            setDetectionFeedback(
+              `No Face Match — Angle mismatch (${evaluation.bestStaffName}: ${evaluation.bestDistance?.toFixed(2)}, 2nd: ${evaluation.secondSampleDistance?.toFixed(2)})`
+            );
+          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.70) {
+            setDetectionFeedback(
+              `No Face Match (${evaluation.bestStaffName}: ${evaluation.bestDistance.toFixed(2)} > max ${currentThreshold})`
             );
           } else {
             setDetectionFeedback('No Face Match — Face not registered');
@@ -746,9 +750,9 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
                 }}
                 className="bg-white border border-slate-200 rounded-lg px-2 py-0.5 text-xs text-slate-700 font-mono shadow-2xs focus:outline-hidden cursor-pointer"
               >
-                <option value={0.39}>Ultra Strict (0.39)</option>
-                <option value={0.44}>Strict Balanced (0.44 - Recommended)</option>
-                <option value={0.48}>Standard (0.48)</option>
+                <option value={0.45}>Strict (0.45)</option>
+                <option value={0.50}>Balanced (0.50 - Recommended)</option>
+                <option value={0.54}>Lenient (0.54)</option>
               </select>
             </div>
           </div>
@@ -827,7 +831,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100/90 px-2.5 py-0.5 rounded-full border border-emerald-200 inline-flex items-center gap-1">
                   <Sparkles className="w-3 h-3 text-emerald-600" />
-                  <span>4-Frame Verified ({matchedCandidate.confidencePercent}% Similarity)</span>
+                  <span>{REQUIRED_CONSECUTIVE_FRAMES}-Frame Verified ({matchedCandidate.confidencePercent}% Similarity)</span>
                 </span>
                 <span className="text-xs font-mono text-slate-500">
                   mean dist: {matchedCandidate.distance.toFixed(3)}

@@ -254,14 +254,14 @@ export interface MatchEvaluationResult {
 }
 
 /**
- * Strict calibrated threshold for FaceRecognitionNet with SsdMobilenetv1 + FaceLandmark68Net:
- * - Genuine enrolled face: typically 0.20 to 0.41 against at least one multi-angle template
- * - Unrelated / similar-looking person: typically 0.48 to 1.25+
- * - Strict default threshold: 0.44 (prevents similar-looking unregistered people from matching)
+ * Calibrated threshold for FaceRecognitionNet with SsdMobilenetv1 + FaceLandmark68Net:
+ * - Real enrolled employee live webcam distance: ~0.24 to 0.48 across poses/lighting
+ * - Unrelated staff/strangers measured in production DB: >= 0.625 (similar strangers ~0.52-0.62)
+ * - Recommended strict balanced threshold: 0.50 (strict enough to reject strangers, reliable for real scans)
  */
-export const DEFAULT_MATCH_THRESHOLD = 0.44;
-export const LEGACY_SINGLE_TEMPLATE_CAP = 0.42;
-export const AMBIGUITY_MARGIN_MIN = 0.07;
+export const DEFAULT_MATCH_THRESHOLD = 0.50;
+export const LEGACY_SINGLE_TEMPLATE_CAP = 0.46;
+export const AMBIGUITY_MARGIN_MIN = 0.06;
 
 /**
  * Converts Euclidean distance into a human-readable similarity percentage (0-100%).
@@ -363,12 +363,12 @@ export function evaluateFaceMatch(
     };
   }
 
-  // Gate 2: Multi-sample corroboration (when multiple templates exist, at least 2 templates must support the match)
+  // Gate 2: Multi-sample corroboration (when multiple pose templates exist, at least 2 templates must support the match)
   if (
     best.templateCount >= 2 &&
     best.secondSampleDistance !== undefined &&
-    (best.secondSampleDistance > effectiveThreshold + 0.08 ||
-      best.top2MeanDistance > effectiveThreshold + 0.04)
+    (best.secondSampleDistance > effectiveThreshold + 0.12 ||
+      best.top2MeanDistance > effectiveThreshold + 0.06)
   ) {
     return {
       candidate: null,
@@ -387,7 +387,7 @@ export function evaluateFaceMatch(
   // Gate 3: Inter-employee separation margin (reject ambiguous matches when 2nd employee is also close)
   if (
     secondBest &&
-    secondBest.distance <= effectiveThreshold + 0.08 &&
+    secondBest.distance <= effectiveThreshold + 0.06 &&
     marginToSecondBest !== undefined &&
     marginToSecondBest < AMBIGUITY_MARGIN_MIN
   ) {
