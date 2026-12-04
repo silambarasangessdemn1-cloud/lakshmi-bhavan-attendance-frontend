@@ -3,12 +3,23 @@ import * as faceapi from '@vladmandic/face-api';
 let modelsLoaded = false;
 let modelsLoadingPromise: Promise<void> | null = null;
 let modelLoadError: string | null = null;
+let failedModelUrl: string | null = null;
+
+function getModelsBaseUrl(): string {
+  const base =
+    typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.BASE_URL
+      ? import.meta.env.BASE_URL
+      : '/';
+  return `${base.replace(/\/$/, '')}/models`;
+}
 
 export interface ModelLoadState {
   status: 'idle' | 'loading' | 'loaded' | 'error';
   ssdMobilenetv1: boolean;
   faceLandmark68Net: boolean;
   faceRecognitionNet: boolean;
+  modelUrl: string;
+  failedModelUrl: string | null;
   error: string | null;
 }
 
@@ -25,6 +36,8 @@ export function getModelLoadState(): ModelLoadState {
     ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
     faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
     faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
+    modelUrl: getModelsBaseUrl(),
+    failedModelUrl,
     error: modelLoadError,
   };
 }
@@ -40,33 +53,51 @@ export async function loadFaceRecognitionModels(): Promise<void> {
   if (modelsLoadingPromise) return modelsLoadingPromise;
 
   modelLoadError = null;
+  failedModelUrl = null;
   modelsLoadingPromise = (async () => {
-    try {
-      const MODEL_URL = '/models';
-      if (import.meta.env.DEV) {
-        console.log('[FaceAPI Diagnostics] Loading neural models from:', MODEL_URL);
-      }
+    const MODEL_URL = getModelsBaseUrl();
+    const steps: Array<{ name: string; manifest: string; load: () => Promise<void> }> = [
+      {
+        name: 'ssdMobilenetv1',
+        manifest: `${MODEL_URL}/ssd_mobilenetv1_model-weights_manifest.json`,
+        load: () => faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+      },
+      {
+        name: 'faceLandmark68Net',
+        manifest: `${MODEL_URL}/face_landmark_68_model-weights_manifest.json`,
+        load: () => faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+      },
+      {
+        name: 'faceRecognitionNet',
+        manifest: `${MODEL_URL}/face_recognition_model-weights_manifest.json`,
+        load: () => faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
+      },
+    ];
 
-      await Promise.all([
-        faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
-        faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-        faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
-      ]);
+    try {
+      await Promise.all(
+        steps.map(async (step) => {
+          try {
+            await step.load();
+          } catch (err) {
+            if (!failedModelUrl) failedModelUrl = step.manifest;
+            throw err;
+          }
+        })
+      );
 
       modelsLoaded = true;
       modelLoadError = null;
-      if (import.meta.env.DEV) {
-        console.log('[FaceAPI Diagnostics] Models loaded:', {
-          ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
-          faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
-          faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
-        });
-      }
+      failedModelUrl = null;
     } catch (err: any) {
       modelsLoadingPromise = null;
-      modelLoadError = err?.message || 'Failed to load local face recognition models.';
-      console.error('[FaceAPI Diagnostics] Error loading face models from /models:', err);
-      throw new Error('Failed to load local face recognition models.');
+      modelLoadError = err?.message || 'Failed to load face recognition models.';
+      console.error('[FaceAPI] Model load error:', { failedModelUrl, message: modelLoadError });
+      throw new Error(
+        failedModelUrl
+          ? `Failed to load face recognition model from ${failedModelUrl}`
+          : 'Failed to load local face recognition models.'
+      );
     }
   })();
 
@@ -105,12 +136,17 @@ export function isValidFaceDescriptor(descriptor: number[] | Float32Array | null
   return Math.sqrt(sqSum) > 0.1;
 }
 
+export interface DetectFaceOptions {
+  minConfidence?: number;
+  minHeightRatio?: number;
+}
+
 /**
- * Detects faces in a live video frame using an identical pipeline for enrollment and scanning.
- * Rejects low-confidence boxes, distant background faces, zero vectors, tilted profiles, and multiple faces.
+ * Detects faces in a live video frame using an identical neural pipeline for enrollment and scanning.
  */
 export async function detectFaceInVideo(
-  videoElement: HTMLVideoElement
+  videoElement: HTMLVideoElement,
+  detectOpts?: DetectFaceOptions
 ): Promise<FaceDetectionResult> {
   if (
     !modelsLoaded ||
@@ -125,12 +161,15 @@ export async function detectFaceInVideo(
       faceCount: 0,
       score: 0,
       heightRatio: 0,
-      qualityMessage: 'Initializing camera feed...',
+      qualityMessage: 'Starting camera…',
     };
   }
 
+  const minConfidence = detectOpts?.minConfidence ?? 0.48;
+  const minHeightRatio = detectOpts?.minHeightRatio ?? 0.11;
+
   const options = new faceapi.SsdMobilenetv1Options({
-    minConfidence: 0.48,
+    minConfidence,
     maxResults: 5,
   });
 
@@ -142,9 +181,9 @@ export async function detectFaceInVideo(
   const videoWidth = videoElement.videoWidth || 640;
   const videoHeight = videoElement.videoHeight || 480;
 
-  // Filter plausible foreground faces (at least 11% of video height)
+  // Filter plausible foreground faces
   const significantFaces = results.filter(
-    (r) => r.detection.score >= 0.48 && r.detection.box.height / videoHeight >= 0.11
+    (r) => r.detection.score >= minConfidence && r.detection.box.height / videoHeight >= minHeightRatio
   );
 
   if (significantFaces.length === 0) {
@@ -155,7 +194,7 @@ export async function detectFaceInVideo(
       faceCount: 0,
       score: 0,
       heightRatio: 0,
-      qualityMessage: 'No clear face detected. Position face inside the oval.',
+      qualityMessage: 'No face detected — move closer and face the camera',
     };
   }
 
@@ -167,7 +206,7 @@ export async function detectFaceInVideo(
       faceCount: significantFaces.length,
       score: 0,
       heightRatio: 0,
-      qualityMessage: `${significantFaces.length} faces detected. Only one person at a time.`,
+      qualityMessage: 'Multiple faces detected — ensure only one person is visible',
     };
   }
 

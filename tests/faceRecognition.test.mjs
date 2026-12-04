@@ -214,3 +214,14 @@ test('FaceAttendanceModal source stops all camera media tracks and closes only a
     /if \(popup\.kind === 'match_success'\)[\s\S]*stopCamera\(\);[\s\S]*onAttendanceRecordedSuccessRef\.current\(popup\)/
   );
 });
+
+test('FaceRegistrationModal enforces video readiness, full track cleanup, and non-blocking capture button', () => {
+  const regSrc = fs.readFileSync(
+    path.join(frontendRoot, 'src/components/FaceRegistrationModal.tsx'),
+    'utf8'
+  );
+  assert.match(regSrc, /waitForVideoReady/);
+  assert.match(regSrc, /streamRef\.current\.getTracks\(\)\.forEach\(\(track\) => track\.stop\(\)\)/);
+  assert.match(regSrc, /videoRef\.current\.srcObject = null/);
+  assert.doesNotMatch(regSrc, /!detectionState\.isCentered\s*\|\|[\s\S]{0,120}Capture/);
+});
