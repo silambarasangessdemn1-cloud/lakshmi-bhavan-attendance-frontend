@@ -56,7 +56,12 @@ interface StaffContextType {
   enrollStaffFace: (
     staffId: string,
     descriptors: number[] | number[][]
-  ) => Promise<{ success: boolean; message?: string }>;
+  ) => Promise<{
+    success: boolean;
+    message?: string;
+    verifiedCount?: number;
+    branchId?: string;
+  }>;
   deleteStaffFace: (staffId: string) => Promise<{ success: boolean; message?: string }>;
   getAttendanceForStaffAndMonth: (staffId: string, month: string) => AttendanceRecord[];
   getAttendanceForDate: (date: string) => AttendanceRecord[];
@@ -497,26 +502,91 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const enrollStaffFace = async (
     staffId: string,
     descriptorsInput: number[] | number[][]
-  ): Promise<{ success: boolean; message?: string }> => {
+  ): Promise<{ success: boolean; message?: string; verifiedCount?: number; branchId?: string }> => {
     try {
       const descriptors: number[][] = Array.isArray(descriptorsInput[0])
         ? (descriptorsInput as number[][])
         : [descriptorsInput as number[]];
 
-      await api.enrollStaffFace(staffId, descriptors);
+      const validLocally =
+        descriptors.length > 0 &&
+        descriptors.every(
+          (vec) =>
+            Array.isArray(vec) &&
+            vec.length === 128 &&
+            vec.every((n) => typeof n === 'number' && Number.isFinite(n))
+        );
+      if (!validLocally) {
+        return {
+          success: false,
+          message: 'Captured face descriptor failed local 128-D finite validation.',
+        };
+      }
+
+      const saved = await api.enrollStaffFace(staffId, descriptors);
+      if (!saved || !saved.faceEnrolled) {
+        return {
+          success: false,
+          message: 'Backend did not confirm face enrollment.',
+        };
+      }
+
+      // Immediately verify the saved biometric templates can be retrieved again from the backend
+      const targetBranch = saved.branchId || getStaff(staffId)?.branchId || 'all';
+      const retrievedRoster = await api.getStaffFaceDescriptors(targetBranch);
+      const normalizedTargetId = staffId.trim().toLowerCase();
+      const verifiedEntry = retrievedRoster.find(
+        (s) => (s.id || '').trim().toLowerCase() === normalizedTargetId
+      );
+
+      if (!verifiedEntry) {
+        return {
+          success: false,
+          message:
+            'Face was uploaded, but the template was not returned by the recognition endpoint (check if employee is Active and branch assignment matches).',
+        };
+      }
+
+      const retrievedTemplates =
+        Array.isArray(verifiedEntry.faceDescriptors) && verifiedEntry.faceDescriptors.length > 0
+          ? verifiedEntry.faceDescriptors
+          : verifiedEntry.faceDescriptor
+          ? [verifiedEntry.faceDescriptor]
+          : [];
+
+      const retrievedValid =
+        retrievedTemplates.length >= descriptors.length &&
+        retrievedTemplates.every(
+          (vec) =>
+            Array.isArray(vec) &&
+            vec.length === 128 &&
+            vec.every((n) => typeof n === 'number' && Number.isFinite(n))
+        );
+
+      if (!retrievedValid) {
+        return {
+          success: false,
+          message: 'Retrieved template failed 128-D integrity check after saving.',
+        };
+      }
+
       setStaff((prev) =>
         prev.map((s) =>
-          s.id === staffId
-            ? { ...s, faceEnrolled: true, faceDescriptor: descriptors[0], faceDescriptors: descriptors }
+          s.id.trim().toLowerCase() === normalizedTargetId
+            ? { ...s, faceEnrolled: true }
             : s
         )
       );
       showToast(
-        `Face enrolled successfully (${descriptors.length} template${descriptors.length > 1 ? 's' : ''})`,
+        `Face enrolled & verified (${retrievedTemplates.length} template${retrievedTemplates.length > 1 ? 's' : ''})`,
         'success',
         'Face Registration'
       );
-      return { success: true };
+      return {
+        success: true,
+        verifiedCount: retrievedTemplates.length,
+        branchId: verifiedEntry.branchId || saved.branchId || '',
+      };
     } catch (err: any) {
       showToast(err.message || 'Failed to enroll face', 'error', 'Face Registration');
       return { success: false, message: err.message };

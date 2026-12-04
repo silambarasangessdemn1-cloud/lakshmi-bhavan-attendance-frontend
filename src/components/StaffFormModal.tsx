@@ -93,7 +93,12 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       if (e.key === 'Escape' && isOpen) onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    const liveEditStaff = staffToEdit
+    ? staff.find((s) => s.id === staffToEdit.id) || staffToEdit
+    : null;
+  const isEditFaceEnrolled = Boolean(liveEditStaff?.faceEnrolled ?? formData.faceEnrolled);
+
+  return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -258,6 +263,11 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
     }
   };
 
+  const liveEditStaff = staffToEdit
+    ? staff.find((s) => s.id === staffToEdit.id) || staffToEdit
+    : null;
+  const isEditFaceEnrolled = Boolean(liveEditStaff?.faceEnrolled ?? formData.faceEnrolled);
+
   return (
     <div
       onClick={(e) => {
@@ -367,17 +377,17 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                     type="button"
                     onClick={() => setIsFaceRegOpen(true)}
                     className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
-                      staffToEdit.faceEnrolled
+                      isEditFaceEnrolled
                         ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
                     }`}
                   >
                     <ScanFace className="w-3.5 h-3.5 text-emerald-600" />
                     <span>
-                      {staffToEdit.faceEnrolled ? 'Face Registered (Manage)' : 'Register Face Biometrics'}
+                      {isEditFaceEnrolled ? 'Face Registered (Manage)' : 'Register Face Biometrics'}
                     </span>
                   </button>
-                  {staffToEdit.faceEnrolled && (
+                  {isEditFaceEnrolled && (
                     <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">
                       &bull; Biometrics Active
                     </span>
@@ -951,13 +961,16 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       </div>
 
       {/* Face Registration Modal */}
-      {isFaceRegOpen && staffToEdit && (
+      {isFaceRegOpen && liveEditStaff && (
         <FaceRegistrationModal
           isOpen={isFaceRegOpen}
           onClose={() => setIsFaceRegOpen(false)}
-          staff={staffToEdit}
+          staff={liveEditStaff}
           onSuccess={() => {
             setFormData((prev) => ({ ...prev, faceEnrolled: true }));
+          }}
+          onDeleted={() => {
+            setFormData((prev) => ({ ...prev, faceEnrolled: false }));
           }}
         />
       )}

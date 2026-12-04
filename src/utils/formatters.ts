@@ -53,6 +53,21 @@ export function formatDatePretty(dateStr: string): string {
 }
 
 /**
+ * Converts a 24-hour "HH:MM" time string from the backend into readable "hh:mm AM/PM" format.
+ */
+export function formatTime12Hour(time24?: string): string {
+  if (!time24 || typeof time24 !== 'string') return '';
+  const match = time24.trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return time24;
+  const hour24 = Number(match[1]);
+  const minutes = match[2];
+  if (!Number.isFinite(hour24) || hour24 < 0 || hour24 > 23) return time24;
+  const period = hour24 >= 12 ? 'PM' : 'AM';
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${String(hour12).padStart(2, '0')}:${minutes} ${period}`;
+}
+
+/**
  * Converts a numeric amount to Indian English words for professional payslips
  * Handles decimals (paise) and supports arbitrarily large crore values.
  */

@@ -17,6 +17,8 @@ import {
   ScanFace,
 } from 'lucide-react';
 import { FaceAttendanceModal } from './FaceAttendanceModal';
+import { FaceScanResultPopup } from './FaceScanResultPopup';
+import { FaceScanPopupState } from '../utils/faceAttendanceFeedback';
 import { useStaff } from '../context/StaffContext';
 import { AttendanceRecord, AttendanceStatus } from '../types';
 import { StaffAvatar } from './StaffAvatar';
@@ -48,6 +50,7 @@ export const AttendanceView: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<AttendanceStatus | 'all'>('all');
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
   const [isFaceAttendanceOpen, setIsFaceAttendanceOpen] = useState<boolean>(false);
+  const [faceResultPopup, setFaceResultPopup] = useState<FaceScanPopupState | null>(null);
 
   // Draft attendance state for selectedDate (NOT automatic save)
   const [draftRecords, setDraftRecords] = useState<Record<string, AttendanceRecord>>({});
@@ -449,7 +452,10 @@ export const AttendanceView: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between md:justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => setIsFaceAttendanceOpen(true)}
+                onClick={() => {
+                  setFaceResultPopup(null);
+                  setIsFaceAttendanceOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 rounded-lg transition-all whitespace-nowrap shadow-xs shadow-indigo-600/20 cursor-pointer"
                 title="Scan faces using webcam to mark attendance"
               >
@@ -990,6 +996,18 @@ export const AttendanceView: React.FC = () => {
           isOpen={isFaceAttendanceOpen}
           onClose={() => setIsFaceAttendanceOpen(false)}
           selectedDate={selectedDate}
+          onAttendanceRecordedSuccess={(popup) => {
+            setIsFaceAttendanceOpen(false);
+            setFaceResultPopup(popup);
+          }}
+        />
+      )}
+
+      {/* Persistent Success Popup shown after scanner modal and webcam close */}
+      {faceResultPopup && (
+        <FaceScanResultPopup
+          popup={faceResultPopup}
+          onClose={() => setFaceResultPopup(null)}
         />
       )}
     </div>

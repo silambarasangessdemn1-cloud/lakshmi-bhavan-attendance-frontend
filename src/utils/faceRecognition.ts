@@ -2,6 +2,32 @@ import * as faceapi from '@vladmandic/face-api';
 
 let modelsLoaded = false;
 let modelsLoadingPromise: Promise<void> | null = null;
+let modelLoadError: string | null = null;
+
+export interface ModelLoadState {
+  status: 'idle' | 'loading' | 'loaded' | 'error';
+  ssdMobilenetv1: boolean;
+  faceLandmark68Net: boolean;
+  faceRecognitionNet: boolean;
+  error: string | null;
+}
+
+export function getModelLoadState(): ModelLoadState {
+  const status: ModelLoadState['status'] = modelsLoaded
+    ? 'loaded'
+    : modelLoadError
+    ? 'error'
+    : modelsLoadingPromise
+    ? 'loading'
+    : 'idle';
+  return {
+    status,
+    ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
+    faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
+    faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
+    error: modelLoadError,
+  };
+}
 
 /**
  * Loads face recognition neural models once from the local /models directory:
@@ -13,10 +39,13 @@ export async function loadFaceRecognitionModels(): Promise<void> {
   if (modelsLoaded) return;
   if (modelsLoadingPromise) return modelsLoadingPromise;
 
+  modelLoadError = null;
   modelsLoadingPromise = (async () => {
     try {
       const MODEL_URL = '/models';
-      console.log('[FaceAPI Diagnostics] Loading neural models from:', MODEL_URL);
+      if (import.meta.env.DEV) {
+        console.log('[FaceAPI Diagnostics] Loading neural models from:', MODEL_URL);
+      }
 
       await Promise.all([
         faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
@@ -25,14 +54,18 @@ export async function loadFaceRecognitionModels(): Promise<void> {
       ]);
 
       modelsLoaded = true;
-      console.log('[FaceAPI Diagnostics] ✅ Models loaded:', {
-        ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
-        faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
-        faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
-      });
-    } catch (err) {
+      modelLoadError = null;
+      if (import.meta.env.DEV) {
+        console.log('[FaceAPI Diagnostics] Models loaded:', {
+          ssdMobilenetv1: faceapi.nets.ssdMobilenetv1.isLoaded,
+          faceLandmark68Net: faceapi.nets.faceLandmark68Net.isLoaded,
+          faceRecognitionNet: faceapi.nets.faceRecognitionNet.isLoaded,
+        });
+      }
+    } catch (err: any) {
       modelsLoadingPromise = null;
-      console.error('[FaceAPI Diagnostics] ❌ Error loading face models from /models:', err);
+      modelLoadError = err?.message || 'Failed to load local face recognition models.';
+      console.error('[FaceAPI Diagnostics] Error loading face models from /models:', err);
       throw new Error('Failed to load local face recognition models.');
     }
   })();
@@ -235,10 +268,24 @@ export interface MatchCandidate {
 
 export type MatchRejectionReason =
   | 'NO_ENROLLED_TEMPLATES'
+  | 'INVALID_LIVE_DESCRIPTOR'
   | 'DISTANCE_EXCEEDS_THRESHOLD'
   | 'MULTI_SAMPLE_MISMATCH'
   | 'AMBIGUOUS_MATCH'
   | 'NONE';
+
+export interface TestedStaffDiagnostic {
+  staffId: string;
+  staffName: string;
+  branchId?: string;
+  rawTemplateCount: number;
+  validTemplateCount: number;
+  descriptorLengths: number[];
+  templatesValid: boolean;
+  distance?: number;
+  secondSampleDistance?: number;
+  effectiveThreshold: number;
+}
 
 export interface MatchEvaluationResult {
   candidate: MatchCandidate | null;
@@ -246,11 +293,13 @@ export interface MatchEvaluationResult {
   bestStaffName?: string;
   bestDistance?: number;
   bestTemplateCount?: number;
+  effectiveThreshold?: number;
   secondSampleDistance?: number;
   secondBestStaffId?: string;
   secondBestDistance?: number;
   marginToSecondBest?: number;
   rejectionReason: MatchRejectionReason;
+  testedStaff?: TestedStaffDiagnostic;
 }
 
 /**
@@ -287,27 +336,70 @@ export function evaluateFaceMatch(
   enrolledStaff: Array<{
     id: string;
     name: string;
+    branchId?: string;
     faceDescriptor?: number[];
     faceDescriptors?: number[][];
   }>,
-  threshold: number = DEFAULT_MATCH_THRESHOLD
+  threshold: number = DEFAULT_MATCH_THRESHOLD,
+  testedStaffId?: string
 ): MatchEvaluationResult {
-  if (!isValidFaceDescriptor(queryDescriptor) || !enrolledStaff || enrolledStaff.length === 0) {
+  if (!isValidFaceDescriptor(queryDescriptor)) {
+    return {
+      candidate: null,
+      rejectionReason: 'INVALID_LIVE_DESCRIPTOR',
+    };
+  }
+
+  if (!enrolledStaff || enrolledStaff.length === 0) {
     return {
       candidate: null,
       rejectionReason: 'NO_ENROLLED_TEMPLATES',
     };
   }
 
+  const getStaffTemplates = (s: {
+    faceDescriptor?: number[];
+    faceDescriptors?: number[][];
+  }) => {
+    const rawTemplates =
+      Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
+        ? s.faceDescriptors
+        : s.faceDescriptor
+        ? [s.faceDescriptor]
+        : [];
+    const descriptorLengths = rawTemplates.map((t) => (Array.isArray(t) ? t.length : 0));
+    const validTemplates = rawTemplates.filter(isValidFaceDescriptor);
+    return { rawTemplates, descriptorLengths, validTemplates };
+  };
+
+  let testedStaffDiagnostic: TestedStaffDiagnostic | undefined;
+  if (testedStaffId && testedStaffId !== 'AUTO') {
+    const target = enrolledStaff.find((s) => s.id === testedStaffId);
+    if (target) {
+      const { rawTemplates, descriptorLengths, validTemplates } = getStaffTemplates(target);
+      const sampleDistances = validTemplates
+        .map((tmpl) => calculateEuclideanDistance(queryDescriptor, tmpl))
+        .sort((a, b) => a - b);
+      const eff =
+        validTemplates.length === 1 ? Math.min(threshold, LEGACY_SINGLE_TEMPLATE_CAP) : threshold;
+      testedStaffDiagnostic = {
+        staffId: target.id,
+        staffName: target.name,
+        branchId: target.branchId,
+        rawTemplateCount: rawTemplates.length,
+        validTemplateCount: validTemplates.length,
+        descriptorLengths,
+        templatesValid: rawTemplates.length > 0 && validTemplates.length === rawTemplates.length,
+        distance: sampleDistances[0],
+        secondSampleDistance: sampleDistances[1],
+        effectiveThreshold: eff,
+      };
+    }
+  }
+
   const ranked = enrolledStaff
     .map((s) => {
-      const rawTemplates =
-        Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
-          ? s.faceDescriptors
-          : s.faceDescriptor
-          ? [s.faceDescriptor]
-          : [];
-      const validTemplates = rawTemplates.filter(isValidFaceDescriptor);
+      const { rawTemplates, descriptorLengths, validTemplates } = getStaffTemplates(s);
       if (validTemplates.length === 0) return null;
 
       const sampleDistances = validTemplates
@@ -322,6 +414,10 @@ export function evaluateFaceMatch(
       return {
         staffId: s.id,
         name: s.name,
+        branchId: s.branchId,
+        rawTemplateCount: rawTemplates.length,
+        descriptorLengths,
+        templatesValid: validTemplates.length === rawTemplates.length,
         distance: bestDistance,
         secondSampleDistance,
         top2MeanDistance,
@@ -336,6 +432,7 @@ export function evaluateFaceMatch(
     return {
       candidate: null,
       rejectionReason: 'NO_ENROLLED_TEMPLATES',
+      testedStaff: testedStaffDiagnostic,
     };
   }
 
@@ -347,6 +444,21 @@ export function evaluateFaceMatch(
   const effectiveThreshold =
     best.templateCount === 1 ? Math.min(threshold, LEGACY_SINGLE_TEMPLATE_CAP) : threshold;
 
+  if (!testedStaffDiagnostic) {
+    testedStaffDiagnostic = {
+      staffId: best.staffId,
+      staffName: best.name,
+      branchId: best.branchId,
+      rawTemplateCount: best.rawTemplateCount,
+      validTemplateCount: best.templateCount,
+      descriptorLengths: best.descriptorLengths,
+      templatesValid: best.templatesValid,
+      distance: best.distance,
+      secondSampleDistance: best.secondSampleDistance,
+      effectiveThreshold,
+    };
+  }
+
   // Gate 1: Strict primary distance check
   if (best.distance > effectiveThreshold) {
     return {
@@ -355,11 +467,13 @@ export function evaluateFaceMatch(
       bestStaffName: best.name,
       bestDistance: best.distance,
       bestTemplateCount: best.templateCount,
+      effectiveThreshold,
       secondSampleDistance: best.secondSampleDistance,
       secondBestStaffId: secondBest?.staffId,
       secondBestDistance: secondBest?.distance,
       marginToSecondBest,
       rejectionReason: 'DISTANCE_EXCEEDS_THRESHOLD',
+      testedStaff: testedStaffDiagnostic,
     };
   }
 
@@ -367,8 +481,8 @@ export function evaluateFaceMatch(
   if (
     best.templateCount >= 2 &&
     best.secondSampleDistance !== undefined &&
-    (best.secondSampleDistance > effectiveThreshold + 0.12 ||
-      best.top2MeanDistance > effectiveThreshold + 0.06)
+    (best.secondSampleDistance > effectiveThreshold + 0.15 ||
+      best.top2MeanDistance > effectiveThreshold + 0.08)
   ) {
     return {
       candidate: null,
@@ -376,11 +490,13 @@ export function evaluateFaceMatch(
       bestStaffName: best.name,
       bestDistance: best.distance,
       bestTemplateCount: best.templateCount,
+      effectiveThreshold,
       secondSampleDistance: best.secondSampleDistance,
       secondBestStaffId: secondBest?.staffId,
       secondBestDistance: secondBest?.distance,
       marginToSecondBest,
       rejectionReason: 'MULTI_SAMPLE_MISMATCH',
+      testedStaff: testedStaffDiagnostic,
     };
   }
 
@@ -397,11 +513,13 @@ export function evaluateFaceMatch(
       bestStaffName: best.name,
       bestDistance: best.distance,
       bestTemplateCount: best.templateCount,
+      effectiveThreshold,
       secondSampleDistance: best.secondSampleDistance,
       secondBestStaffId: secondBest.staffId,
       secondBestDistance: secondBest.distance,
       marginToSecondBest,
       rejectionReason: 'AMBIGUOUS_MATCH',
+      testedStaff: testedStaffDiagnostic,
     };
   }
 
@@ -411,11 +529,13 @@ export function evaluateFaceMatch(
     bestStaffName: best.name,
     bestDistance: best.distance,
     bestTemplateCount: best.templateCount,
+    effectiveThreshold,
     secondSampleDistance: best.secondSampleDistance,
     secondBestStaffId: secondBest?.staffId,
     secondBestDistance: secondBest?.distance,
     marginToSecondBest,
     rejectionReason: 'NONE',
+    testedStaff: testedStaffDiagnostic,
   };
 }
 

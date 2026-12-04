@@ -13,8 +13,10 @@ import {
 } from 'lucide-react';
 import { StaffMember } from '../types';
 import { useStaff } from '../context/StaffContext';
+import { useAuth } from '../context/AuthContext';
 import {
   loadFaceRecognitionModels,
+  getModelLoadState,
   detectFaceInVideo,
   isValidFaceDescriptor,
   calculateEuclideanDistance,
@@ -27,6 +29,7 @@ interface FaceRegistrationModalProps {
   onClose: () => void;
   staff: StaffMember;
   onSuccess?: () => void;
+  onDeleted?: () => void;
 }
 
 const ENROLLMENT_POSES = [
@@ -61,8 +64,15 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
   onClose,
   staff,
   onSuccess,
+  onDeleted,
 }) => {
   const { enrollStaffFace, deleteStaffFace, showToast } = useStaff();
+  const { branches } = useAuth();
+
+  const staffBranch = branches.find((b) => b.id === staff.branchId);
+  const staffBranchDisplay = staffBranch
+    ? `${staffBranch.name} (${staffBranch.code})`
+    : staff.branchId || 'All / Unassigned Branch';
 
   const [mode, setMode] = useState<'view' | 'capture'>(() =>
     staff.faceEnrolled ? 'view' : 'capture'
@@ -74,21 +84,32 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
     detected: boolean;
     isCentered: boolean;
     multipleFaces: boolean;
+    faceCount: number;
     score: number;
+    descriptorLength: number;
+    descriptorValid: boolean;
     message: string;
     descriptor: number[] | null;
   }>({
     detected: false,
     isCentered: false,
     multipleFaces: false,
+    faceCount: 0,
     score: 0,
+    descriptorLength: 0,
+    descriptorValid: false,
     message: 'Aligning camera...',
     descriptor: null,
   });
 
   const [capturedSamples, setCapturedSamples] = useState<number[][]>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [saveStatusMessage, setSaveStatusMessage] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const [verifiedEnrollment, setVerifiedEnrollment] = useState<{
+    templateCount: number;
+    branchId: string;
+  } | null>(null);
   const [registrationSuccess, setRegistrationSuccess] = useState<boolean>(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -99,12 +120,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
 
   const currentStepIdx = Math.min(capturedSamples.length, ENROLLMENT_POSES.length - 1);
   const currentPose = ENROLLMENT_POSES[currentStepIdx];
-  const existingTemplateCount =
+  const knownExplicitTemplates =
     Array.isArray(staff.faceDescriptors) && staff.faceDescriptors.length > 0
       ? staff.faceDescriptors.length
-      : staff.faceEnrolled
-      ? 1
-      : 0;
+      : null;
 
   // Stop camera tracks cleanly
   const stopCamera = useCallback(() => {
@@ -126,6 +145,8 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       if (!wasOpenRef.current) {
         wasOpenRef.current = true;
         setRegistrationSuccess(false);
+        setVerifiedEnrollment(null);
+        setSaveStatusMessage(null);
         setCameraError(null);
         setSubmitError(null);
         setCapturedSamples([]);
@@ -219,11 +240,15 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         const result: FaceDetectionResult = await detectFaceInVideo(videoRef.current);
         if (isComponentMounted.current) {
           if (result.status === 'OK') {
+            const descriptorValid = isValidFaceDescriptor(result.descriptor);
             setDetectionState({
               detected: true,
               isCentered: result.isCentered,
               multipleFaces: false,
+              faceCount: result.faceCount,
               score: result.score,
+              descriptorLength: result.descriptor.length,
+              descriptorValid,
               message: result.qualityMessage,
               descriptor: result.descriptor,
             });
@@ -232,7 +257,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               detected: false,
               isCentered: false,
               multipleFaces: true,
+              faceCount: result.faceCount,
               score: 0,
+              descriptorLength: 0,
+              descriptorValid: false,
               message: result.qualityMessage,
               descriptor: null,
             });
@@ -241,7 +269,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
               detected: false,
               isCentered: false,
               multipleFaces: false,
+              faceCount: result.faceCount,
               score: result.score,
+              descriptorLength: 0,
+              descriptorValid: false,
               message: result.qualityMessage || 'No clear face detected.',
               descriptor: null,
             });
@@ -261,16 +292,28 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
 
   const handleCapturePose = async () => {
     if (
+      !detectionState.detected ||
+      !detectionState.isCentered ||
+      detectionState.score < 0.48 ||
       !detectionState.descriptor ||
       detectionState.multipleFaces ||
       !isValidFaceDescriptor(detectionState.descriptor)
     ) {
-      showToast('Ensure a single clear face is visible to the camera before capturing.', 'info');
+      const msg =
+        detectionState.message ||
+        'Wait for a single, centered face inside the green oval before capturing.';
+      setSubmitError(msg);
+      showToast(msg, 'info');
       return;
     }
 
     setSubmitError(null);
     const newSample = detectionState.descriptor.map((v) => Number(v.toFixed(6)));
+
+    if (!isValidFaceDescriptor(newSample)) {
+      setSubmitError('Extracted descriptor failed 128-D finite validation. Please hold steady and retry.');
+      return;
+    }
 
     // Consistency guard across poses: reject if completely different person swaps in mid-capture
     if (capturedSamples.length > 0) {
@@ -298,23 +341,31 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       return;
     }
 
-    // All 4 distinct pose descriptors captured — save separate un-averaged descriptors to backend
+    // Step 1-4: Validate, save to backend, and verify template retrieval before marking success
     setIsSubmitting(true);
+    setSaveStatusMessage('Validating 128-D vectors, saving to database, and verifying retrieval...');
     try {
       const res = await enrollStaffFace(staff.id, nextSamples);
-      if (res.success) {
+      if (res.success && (res.verifiedCount || 0) >= nextSamples.length) {
+        setVerifiedEnrollment({
+          templateCount: res.verifiedCount || nextSamples.length,
+          branchId: res.branchId || staff.branchId || '',
+        });
         setRegistrationSuccess(true);
+        setSaveStatusMessage(null);
         stopCamera();
         if (onSuccess) onSuccess();
-        setTimeout(() => {
-          onClose();
-        }, 1600);
       } else {
-        setSubmitError(res.message || 'Failed to save face registration. Please retry Step 4.');
+        setSubmitError(
+          res.message ||
+            'Face enrollment could not be verified on the server. Please check employee status/branch and retry.'
+        );
+        setSaveStatusMessage(null);
       }
     } catch (err: any) {
       const msg = err.message || 'Failed to save face registration.';
       setSubmitError(msg);
+      setSaveStatusMessage(null);
       showToast(msg, 'error');
     } finally {
       if (isComponentMounted.current) {
@@ -335,7 +386,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
       if (res.success) {
         setCapturedSamples([]);
         setMode('capture');
-        if (onSuccess) onSuccess();
+        if (onDeleted) onDeleted();
       }
     } catch (err: any) {
       showToast(err.message || 'Failed to delete face registration.', 'error');
@@ -387,14 +438,43 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
         {/* Content Body */}
         <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
           {registrationSuccess ? (
-            <div className="py-8 text-center space-y-3 animate-in fade-in zoom-in-95 duration-200">
+            <div className="py-6 text-center space-y-4 animate-in fade-in zoom-in-95 duration-200">
               <div className="w-16 h-16 mx-auto rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center ring-8 ring-emerald-50">
                 <CheckCircle2 className="w-9 h-9" />
               </div>
-              <h4 className="text-lg font-bold text-slate-900">4-Angle Face Enrollment Complete!</h4>
-              <p className="text-xs text-slate-500 max-w-xs mx-auto">
-                4 distinct biometric pose templates saved for {staff.name}. Unregistered visitors will be strictly rejected.
-              </p>
+              <div>
+                <h4 className="text-lg font-bold text-slate-900">Face Enrollment Saved &amp; Verified!</h4>
+                <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
+                  Biometric templates were saved to the backend and re-verified for attendance recognition.
+                </p>
+              </div>
+              <div className="mx-auto max-w-sm bg-slate-50 border border-slate-200 rounded-2xl p-3.5 text-left space-y-1.5 text-xs">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Employee Name</span>
+                  <span className="font-bold text-slate-900">{staff.name}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Employee ID</span>
+                  <span className="font-mono font-semibold text-slate-800">{staff.id}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Branch</span>
+                  <span className="font-semibold text-slate-800 text-right">{staffBranchDisplay}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Enrollment Status</span>
+                  <span className="font-bold text-emerald-700">
+                    Enrolled &amp; Verified ({verifiedEnrollment?.templateCount || 4} Pose Templates)
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-6 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 rounded-xl shadow-md shadow-emerald-700/20 cursor-pointer"
+              >
+                Done
+              </button>
             </div>
           ) : mode === 'view' && staff.faceEnrolled ? (
             /* View Enrolled Status Mode */
@@ -407,18 +487,20 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-bold text-emerald-900">Biometric Profile Registered</span>
                     <span className="text-[10px] font-bold bg-emerald-200/80 text-emerald-800 px-2 py-0.5 rounded-full">
-                      {existingTemplateCount} {existingTemplateCount === 1 ? 'Template' : 'Pose Templates'}
+                      {knownExplicitTemplates
+                        ? `${knownExplicitTemplates} ${knownExplicitTemplates === 1 ? 'Template' : 'Pose Templates'}`
+                        : 'Enrolled Active'}
                     </span>
                   </div>
                   <p className="text-xs text-emerald-700/80 mt-0.5">
-                    {existingTemplateCount >= 2
-                      ? 'Multi-angle biometric templates active for strict attendance verification.'
-                      : 'Legacy single template registered. Re-register with 4 poses for maximum false-positive protection.'}
+                    {knownExplicitTemplates === 1
+                      ? 'Legacy single template registered. Re-register with 4 poses for maximum accuracy.'
+                      : 'Facial biometrics active in backend for strict attendance verification.'}
                   </p>
                 </div>
               </div>
 
-              {existingTemplateCount === 1 && (
+              {knownExplicitTemplates === 1 && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <span>
@@ -431,7 +513,7 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 <StaffAvatar name={staff.name} photo={staff.photo} size="md" />
                 <div className="flex-1 min-w-0 text-xs">
                   <p className="font-bold text-slate-800 truncate">{staff.name}</p>
-                  <p className="text-slate-500 font-mono text-[11px]">{staff.id} &bull; {staff.designation}</p>
+                  <p className="text-slate-500 font-mono text-[11px]">{staff.id} &bull; {staffBranchDisplay}</p>
                 </div>
               </div>
 
@@ -508,10 +590,31 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                 )}
               </div>
 
+              {saveStatusMessage && (
+                <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-xl text-xs text-indigo-800 flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 text-indigo-600 shrink-0 animate-spin" />
+                  <span>{saveStatusMessage}</span>
+                </div>
+              )}
+
               {submitError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                   <span>{submitError}</span>
+                </div>
+              )}
+
+              {import.meta.env.DEV && (
+                <div className="p-2.5 bg-slate-900 text-slate-200 rounded-xl font-mono text-[10px] grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1 border border-slate-700">
+                  <div>Models: <span className="text-emerald-400">{getModelLoadState().status}</span></div>
+                  <div>Camera: <span className="text-emerald-400">{cameraActive ? 'active' : cameraError ? 'error' : 'init'}</span></div>
+                  <div>Faces: <span className="text-sky-300">{detectionState.faceCount}</span></div>
+                  <div>Score: <span className="text-sky-300">{detectionState.score.toFixed(3)}</span></div>
+                  <div>Centered: <span className={detectionState.isCentered ? 'text-emerald-400' : 'text-amber-400'}>{String(detectionState.isCentered)}</span></div>
+                  <div>Desc: <span className={detectionState.descriptorValid ? 'text-emerald-400' : 'text-amber-400'}>{detectionState.descriptorLength}D ({detectionState.descriptorValid ? 'valid' : 'invalid'})</span></div>
+                  <div className="col-span-2 sm:col-span-3 truncate text-slate-400">
+                    Target: {staff.id} &bull; Branch: {staff.branchId || 'NONE'} &bull; Captured: {capturedSamples.length}/4
+                  </div>
                 </div>
               )}
 
@@ -599,7 +702,10 @@ export const FaceRegistrationModal: React.FC<FaceRegistrationModalProps> = ({
                     disabled={
                       !cameraActive ||
                       !detectionState.detected ||
+                      !detectionState.isCentered ||
+                      detectionState.score < 0.48 ||
                       !detectionState.descriptor ||
+                      !detectionState.descriptorValid ||
                       detectionState.multipleFaces ||
                       isSubmitting
                     }

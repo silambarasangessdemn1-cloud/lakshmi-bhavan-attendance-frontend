@@ -252,12 +252,14 @@ export const api = {
   enrollStaffFace: async (
     id: string,
     descriptorsInput: number[] | number[][]
-  ): Promise<{ id: string; faceEnrolled: boolean; templateCount?: number }> => {
+  ): Promise<{ id: string; name?: string; branchId?: string; faceEnrolled: boolean; templateCount?: number }> => {
     const descriptors: number[][] = Array.isArray(descriptorsInput[0])
       ? (descriptorsInput as number[][])
       : [descriptorsInput as number[]];
 
-    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean; templateCount?: number }>>(
+    const res = await request<
+      ApiResponse<{ id: string; name?: string; branchId?: string; faceEnrolled: boolean; templateCount?: number }>
+    >(
       `/staff/${encodeURIComponent(id)}/enroll-face`,
       {
         method: 'POST',

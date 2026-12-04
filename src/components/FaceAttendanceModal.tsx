@@ -23,18 +23,28 @@ import { api } from '../services/api';
 import { EnrolledFaceStaff, FaceMarkResult } from '../types';
 import {
   loadFaceRecognitionModels,
+  getModelLoadState,
   detectFaceInVideo,
+  isValidFaceDescriptor,
   evaluateFaceMatch,
   MatchCandidate,
   MatchEvaluationResult,
   DEFAULT_MATCH_THRESHOLD,
 } from '../utils/faceRecognition';
+import {
+  FaceScanPopupState,
+  buildAttendanceResultPopup,
+  buildAttendanceSaveFailedPopup,
+  buildNotMatchedPopup,
+} from '../utils/faceAttendanceFeedback';
+import { FaceScanResultPopup } from './FaceScanResultPopup';
 import { StaffAvatar } from './StaffAvatar';
 
 interface FaceAttendanceModalProps {
   isOpen: boolean;
   onClose: () => void;
   selectedDate?: string;
+  onAttendanceRecordedSuccess?: (popup: FaceScanPopupState) => void;
 }
 
 // Synthesizer chime for acoustic feedback
@@ -71,6 +81,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   isOpen,
   onClose,
   selectedDate,
+  onAttendanceRecordedSuccess,
 }) => {
   const { recordFaceAttendance, showToast } = useStaff();
   const { activeBranchId, branches, isSuperAdmin } = useAuth();
@@ -87,9 +98,52 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   // States
   const [isLoadingModels, setIsLoadingModels] = useState<boolean>(true);
   const [isLoadingRoster, setIsLoadingRoster] = useState<boolean>(true);
+  const [rosterError, setRosterError] = useState<string | null>(null);
   const [enrolledRoster, setEnrolledRoster] = useState<EnrolledFaceStaff[]>([]);
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+
+  // Dev-only diagnostic state
+  const [testedStaffId, setTestedStaffId] = useState<string>('AUTO');
+  const [devDiagnostics, setDevDiagnostics] = useState<{
+    modelStatus: string;
+    cameraStatus: string;
+    facesDetected: number;
+    score: number;
+    isCentered: boolean;
+    enrolledCount: number;
+    enrolledVectorCount: number;
+    branchId: string;
+    testedEmployeeId: string;
+    testedEmployeeName: string;
+    enrollmentDescriptorInfo: string;
+    liveDescriptorInfo: string;
+    matchingDistance: string;
+    secondSampleDistance: string;
+    runnerUpInfo: string;
+    thresholdInfo: string;
+    decision: 'ACCEPTED' | 'REJECTED' | 'PENDING' | 'IDLE';
+    rejectionReason: string;
+  }>({
+    modelStatus: 'idle',
+    cameraStatus: 'initializing',
+    facesDetected: 0,
+    score: 0,
+    isCentered: false,
+    enrolledCount: 0,
+    enrolledVectorCount: 0,
+    branchId: activeBranchId || 'all',
+    testedEmployeeId: 'none',
+    testedEmployeeName: '—',
+    enrollmentDescriptorInfo: 'N/A',
+    liveDescriptorInfo: '0 (not captured)',
+    matchingDistance: 'N/A',
+    secondSampleDistance: 'N/A',
+    runnerUpInfo: 'N/A',
+    thresholdInfo: String(DEFAULT_MATCH_THRESHOLD),
+    decision: 'IDLE',
+    rejectionReason: 'WAITING_FOR_FACE',
+  });
 
   // Recognition detection state
   const [detectionFeedback, setDetectionFeedback] = useState<string>('Initializing camera...');
@@ -98,11 +152,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
   // Confirmation & processing state
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
-  const [resultMessage, setResultMessage] = useState<{
-    type: 'success' | 'warning' | 'info';
-    title: string;
-    description: string;
-  } | null>(null);
+  const [resultPopup, setResultPopup] = useState<FaceScanPopupState | null>(null);
 
   // Conflict state (if staff was previously marked absent or leave)
   const [conflictPrompt, setConflictPrompt] = useState<{
@@ -116,15 +166,28 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   const animFrameRef = useRef<number | null>(null);
   const resumeTimerRef = useRef<number | null>(null);
   const matchHistoryRef = useRef<{ staffId: string; distances: number[] }>({ staffId: '', distances: [] });
+  const unmatchedStreakRef = useRef<number>(0);
   const isPausedRef = useRef<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
+  const isClosingAfterSuccessRef = useRef<boolean>(false);
   const isComponentMounted = useRef<boolean>(true);
   const lastLogTimeRef = useRef<number>(0);
+  const onCloseRef = useRef(onClose);
+  const onAttendanceRecordedSuccessRef = useRef(onAttendanceRecordedSuccess);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    onAttendanceRecordedSuccessRef.current = onAttendanceRecordedSuccess;
+  }, [onAttendanceRecordedSuccess]);
 
   // Live mutable refs to eliminate stale closure traps inside scanning timer
   const enrolledRosterRef = useRef<EnrolledFaceStaff[]>([]);
   const isLoadingRosterRef = useRef<boolean>(true);
   const thresholdRef = useRef<number>(threshold);
+  const testedStaffIdRef = useRef<string>(testedStaffId);
   const autoRecordRef = useRef<boolean>(autoRecord);
   const soundEnabledRef = useRef<boolean>(soundEnabled);
   const attendanceActionRef = useRef<'auto' | 'check-in' | 'check-out'>(attendanceAction);
@@ -141,6 +204,53 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
   useEffect(() => {
     thresholdRef.current = threshold;
   }, [threshold]);
+
+  useEffect(() => {
+    testedStaffIdRef.current = testedStaffId;
+  }, [testedStaffId]);
+
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const modelState = getModelLoadState();
+    const vecCount = enrolledRoster.reduce(
+      (sum, s) =>
+        sum +
+        (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
+          ? s.faceDescriptors.length
+          : s.faceDescriptor
+          ? 1
+          : 0),
+      0
+    );
+    setDevDiagnostics((prev) => ({
+      ...prev,
+      modelStatus: modelState.error
+        ? `error: ${modelState.error}`
+        : `${modelState.status} (SSD:${modelState.ssdMobilenetv1 ? 'Y' : 'N'} LM:${modelState.faceLandmark68Net ? 'Y' : 'N'} Rec:${modelState.faceRecognitionNet ? 'Y' : 'N'})`,
+      cameraStatus: cameraError
+        ? `error: ${cameraError}`
+        : cameraActive
+        ? prev.cameraStatus.startsWith('active')
+          ? prev.cameraStatus
+          : 'active'
+        : isLoadingModels
+        ? 'waiting for models'
+        : 'initializing',
+      enrolledCount: enrolledRoster.length,
+      enrolledVectorCount: vecCount,
+      branchId: selectedBranchId,
+      thresholdInfo: `${threshold.toFixed(2)}`,
+      rejectionReason: rosterError ? `API_ERROR: ${rosterError}` : prev.rejectionReason,
+    }));
+  }, [
+    isLoadingModels,
+    cameraActive,
+    cameraError,
+    enrolledRoster,
+    selectedBranchId,
+    threshold,
+    rosterError,
+  ]);
 
   useEffect(() => {
     autoRecordRef.current = autoRecord;
@@ -162,7 +272,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     showToastRef.current = showToast;
   }, [showToast]);
 
-  // Stop camera tracks cleanly
+  // Stop camera tracks cleanly and detach media stream so browser camera indicator turns off immediately
   const stopCamera = useCallback(() => {
     if (animFrameRef.current) {
       window.clearTimeout(animFrameRef.current);
@@ -177,28 +287,43 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.pause();
+      videoRef.current.srcObject = null;
+    }
     setCameraActive(false);
   }, []);
 
   // Fetch enrolled staff templates for selected branch
   const loadRoster = useCallback(async (branchToFetch: string) => {
     setIsLoadingRoster(true);
+    setRosterError(null);
     isLoadingRosterRef.current = true;
     try {
-      console.log('[FaceAttendance Diagnostics] Fetching face descriptors for branch:', branchToFetch);
+      if (import.meta.env.DEV) {
+        console.log('[FaceAttendance Diagnostics] Fetching face descriptors for branch:', branchToFetch);
+      }
       const data = await api.getStaffFaceDescriptors(branchToFetch);
       if (isComponentMounted.current) {
         enrolledRosterRef.current = data;
         setEnrolledRoster(data);
-        console.log('[FaceAttendance Diagnostics] Retrieved registered employee templates:', {
-          branchId: branchToFetch,
-          templatesCount: data.length,
-          availableStaffIds: data.map((s) => s.id),
-        });
+        if (import.meta.env.DEV) {
+          console.log('[FaceAttendance Diagnostics] Retrieved registered employee templates:', {
+            branchId: branchToFetch,
+            templatesCount: data.length,
+            availableStaffIds: data.map((s) => s.id),
+          });
+        }
       }
     } catch (err: any) {
-      console.error('[FaceAttendance Diagnostics] ❌ Error loading face descriptors:', err);
-      showToast('Could not load face recognition templates for this branch.', 'error');
+      const msg = err?.message || 'Could not load face recognition templates for this branch.';
+      console.error('[FaceAttendance Diagnostics] Error loading face descriptors:', msg);
+      if (isComponentMounted.current) {
+        enrolledRosterRef.current = [];
+        setEnrolledRoster([]);
+        setRosterError(msg);
+      }
+      showToast(msg, 'error');
     } finally {
       if (isComponentMounted.current) {
         isLoadingRosterRef.current = false;
@@ -212,11 +337,13 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     if (isOpen) {
       isComponentMounted.current = true;
       isPausedRef.current = false;
-      setResultMessage(null);
+      isClosingAfterSuccessRef.current = false;
+      setResultPopup(null);
       setConflictPrompt(null);
       setMatchedCandidate(null);
       setCandidateStaff(null);
       matchHistoryRef.current = { staffId: '', distances: [] };
+      unmatchedStreakRef.current = 0;
 
       // Initialize branch selection from active branch
       const initialBranch = activeBranchId || 'all';
@@ -240,8 +367,9 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
     }
     setSelectedBranchId(newBranchId);
     matchHistoryRef.current = { staffId: '', distances: [] };
+    unmatchedStreakRef.current = 0;
     isPausedRef.current = false;
-    setResultMessage(null);
+    setResultPopup(null);
     setConflictPrompt(null);
     setMatchedCandidate(null);
     setCandidateStaff(null);
@@ -283,6 +411,10 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
+          if (!isMounted || !isComponentMounted.current) {
+            stopCamera();
+            return;
+          }
           setCameraActive(true);
           console.log('[FaceAttendance Diagnostics] ✅ Webcam stream started');
           startScanningLoop();
@@ -311,8 +443,86 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
   // Continuous throttled scanning loop (~7 inferences/sec with 3-frame verification)
   const REQUIRED_CONSECUTIVE_FRAMES = 3;
+  const REQUIRED_UNMATCHED_FRAMES = 5;
+  const POPUP_AUTO_CLOSE_MS = 8000;
+
+  const closeResultPopup = useCallback(() => {
+    if (resumeTimerRef.current) {
+      window.clearTimeout(resumeTimerRef.current);
+      resumeTimerRef.current = null;
+    }
+    if (!isComponentMounted.current) return;
+    setResultPopup(null);
+    matchHistoryRef.current = { staffId: '', distances: [] };
+    unmatchedStreakRef.current = 0;
+    isPausedRef.current = false;
+  }, []);
+
+  const showSingleScanPopup = useCallback(
+    (popup: FaceScanPopupState) => {
+      if (!isComponentMounted.current) return;
+      if (resumeTimerRef.current) {
+        window.clearTimeout(resumeTimerRef.current);
+        resumeTimerRef.current = null;
+      }
+      isPausedRef.current = true;
+      matchHistoryRef.current = { staffId: '', distances: [] };
+      unmatchedStreakRef.current = 0;
+      setResultPopup(popup);
+
+      resumeTimerRef.current = window.setTimeout(() => {
+        closeResultPopup();
+      }, POPUP_AUTO_CLOSE_MS);
+    },
+    [closeResultPopup]
+  );
+
+  const totalVectorCount = enrolledRoster.reduce(
+    (sum, s) =>
+      sum +
+      (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
+        ? s.faceDescriptors.length
+        : s.faceDescriptor
+        ? 1
+        : 0),
+    0
+  );
+
+  const selectedBranchRef = useRef<string>(selectedBranchId);
+  useEffect(() => {
+    selectedBranchRef.current = selectedBranchId;
+  }, [selectedBranchId]);
 
   const startScanningLoop = () => {
+    const updateDevDiag = (partial: Partial<typeof devDiagnostics>) => {
+      if (!import.meta.env.DEV || !isComponentMounted.current) return;
+      const modelState = getModelLoadState();
+      const vid = videoRef.current;
+      const roster = enrolledRosterRef.current;
+      const vecCount = roster.reduce(
+        (sum, s) =>
+          sum +
+          (Array.isArray(s.faceDescriptors) && s.faceDescriptors.length > 0
+            ? s.faceDescriptors.length
+            : s.faceDescriptor
+            ? 1
+            : 0),
+        0
+      );
+      setDevDiagnostics((prev) => ({
+        ...prev,
+        modelStatus: `${modelState.status} (SSD:${modelState.ssdMobilenetv1 ? 'Y' : 'N'} LM:${modelState.faceLandmark68Net ? 'Y' : 'N'} Rec:${modelState.faceRecognitionNet ? 'Y' : 'N'})`,
+        cameraStatus:
+          vid && streamRef.current
+            ? `active (${vid.videoWidth}x${vid.videoHeight})`
+            : 'inactive',
+        enrolledCount: roster.length,
+        enrolledVectorCount: vecCount,
+        branchId: selectedBranchRef.current,
+        ...partial,
+      }));
+    };
+
     const loop = async () => {
       if (
         !videoRef.current ||
@@ -331,33 +541,85 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
       try {
         const detection = await detectFaceInVideo(videoRef.current);
+        if (
+          !isComponentMounted.current ||
+          !streamRef.current ||
+          isPausedRef.current ||
+          isClosingAfterSuccessRef.current
+        ) {
+          return;
+        }
+        const liveValid = detection.descriptor.length === 128 && isValidFaceDescriptor(detection.descriptor);
+        const liveInfo =
+          detection.descriptor.length > 0
+            ? `${detection.descriptor.length}D (${liveValid ? 'finite valid' : 'INVALID'})`
+            : '0 (none)';
 
         if (detection.status === 'MULTIPLE_FACES') {
           matchHistoryRef.current = { staffId: '', distances: [] };
+          unmatchedStreakRef.current = 0;
           setDetectionFeedback(detection.qualityMessage);
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: false,
+            liveDescriptorInfo: liveInfo,
+            decision: 'REJECTED',
+            rejectionReason: 'MULTIPLE_FACES',
+          });
           animFrameRef.current = window.setTimeout(loop, 150);
           return;
         }
 
-        if (detection.status !== 'OK' || detection.descriptor.length !== 128) {
+        if (detection.status !== 'OK' || !liveValid) {
           matchHistoryRef.current = { staffId: '', distances: [] };
+          unmatchedStreakRef.current = 0;
           setDetectionFeedback(
             detection.status === 'LOW_QUALITY' ? detection.qualityMessage : 'Scanning for face...'
           );
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            matchingDistance: 'N/A',
+            secondSampleDistance: 'N/A',
+            decision: 'IDLE',
+            rejectionReason: detection.status === 'OK' ? 'INVALID_LIVE_DESCRIPTOR' : detection.status,
+          });
           animFrameRef.current = window.setTimeout(loop, 140);
           return;
         }
 
-        // Strict scan quality & centering gate: never match off-center, tilted, or distant faces
-        if (!detection.isCentered || detection.score < 0.50) {
+        // Strict scan quality & centering gate: match detectFaceInVideo confidence floor (0.48)
+        if (!detection.isCentered || detection.score < 0.48) {
           matchHistoryRef.current = { staffId: '', distances: [] };
+          unmatchedStreakRef.current = 0;
           setDetectionFeedback(detection.qualityMessage);
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            decision: 'REJECTED',
+            rejectionReason: !detection.isCentered
+              ? `OFF_CENTER_OR_POSE (${detection.qualityMessage})`
+              : `LOW_DETECTION_SCORE (${detection.score.toFixed(2)} < 0.48)`,
+          });
           animFrameRef.current = window.setTimeout(loop, 140);
           return;
         }
 
         if (isLoadingRosterRef.current) {
           setDetectionFeedback('Loading enrolled face templates...');
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            decision: 'IDLE',
+            rejectionReason: 'LOADING_ROSTER',
+          });
           animFrameRef.current = window.setTimeout(loop, 140);
           return;
         }
@@ -366,6 +628,19 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
         if (currentRoster.length === 0) {
           setDetectionFeedback('No enrolled faces in selected branch');
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            testedEmployeeId: 'none',
+            testedEmployeeName: '—',
+            enrollmentDescriptorInfo: '0 templates',
+            matchingDistance: 'N/A',
+            secondSampleDistance: 'N/A',
+            decision: 'REJECTED',
+            rejectionReason: 'NO_ENROLLED_TEMPLATES_IN_BRANCH',
+          });
           animFrameRef.current = window.setTimeout(loop, 180);
           return;
         }
@@ -374,42 +649,55 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         const evaluation: MatchEvaluationResult = evaluateFaceMatch(
           detection.descriptor,
           currentRoster,
-          currentThreshold
+          currentThreshold,
+          testedStaffIdRef.current
         );
 
-        const now = Date.now();
-        if (now - lastLogTimeRef.current > 750) {
-          lastLogTimeRef.current = now;
-          console.log('[FaceScan Diagnostics]', {
-            webcamDetection: true,
-            score: Number(detection.score.toFixed(3)),
-            heightRatio: Number(detection.heightRatio.toFixed(3)),
-            isCentered: detection.isCentered,
-            descriptorLength: detection.descriptor.length,
-            templatesCount: currentRoster.length,
-            threshold: currentThreshold,
-            bestStaffId: evaluation.bestStaffId || 'none',
-            bestDistance: evaluation.bestDistance !== undefined ? Number(evaluation.bestDistance.toFixed(4)) : 'N/A',
-            secondSampleDistance:
-              evaluation.secondSampleDistance !== undefined
-                ? Number(evaluation.secondSampleDistance.toFixed(4))
-                : 'N/A',
-            secondBestStaffId: evaluation.secondBestStaffId || 'none',
-            secondBestDistance:
-              evaluation.secondBestDistance !== undefined
-                ? Number(evaluation.secondBestDistance.toFixed(4))
-                : 'N/A',
-            marginToSecondBest:
-              evaluation.marginToSecondBest !== undefined
-                ? Number(evaluation.marginToSecondBest.toFixed(4))
-                : 'N/A',
-            rejectionReason: evaluation.rejectionReason,
-            streakCount: matchHistoryRef.current.distances.length,
-          });
+        const tested = evaluation.testedStaff;
+        const enrollInfo = tested
+          ? `${tested.descriptorLengths.join('/')}D x ${tested.validTemplateCount}/${tested.rawTemplateCount} (${tested.templatesValid ? 'valid' : 'INVALID'})`
+          : 'N/A';
+
+        if (import.meta.env.DEV) {
+          const now = Date.now();
+          if (now - lastLogTimeRef.current > 750) {
+            lastLogTimeRef.current = now;
+            console.log('[FaceScan Diagnostics]', {
+              modelLoaded: getModelLoadState().status,
+              selectedBranchId: selectedBranchRef.current,
+              score: Number(detection.score.toFixed(3)),
+              heightRatio: Number(detection.heightRatio.toFixed(3)),
+              isCentered: detection.isCentered,
+              liveDescriptorLength: detection.descriptor.length,
+              enrolledStaffCount: currentRoster.length,
+              threshold: currentThreshold,
+              effectiveThreshold: evaluation.effectiveThreshold ?? currentThreshold,
+              testedStaffId: tested?.staffId || 'none',
+              testedDistance: tested?.distance !== undefined ? Number(tested.distance.toFixed(4)) : 'N/A',
+              bestStaffId: evaluation.bestStaffId || 'none',
+              bestDistance: evaluation.bestDistance !== undefined ? Number(evaluation.bestDistance.toFixed(4)) : 'N/A',
+              secondSampleDistance:
+                evaluation.secondSampleDistance !== undefined
+                  ? Number(evaluation.secondSampleDistance.toFixed(4))
+                  : 'N/A',
+              secondBestStaffId: evaluation.secondBestStaffId || 'none',
+              secondBestDistance:
+                evaluation.secondBestDistance !== undefined
+                  ? Number(evaluation.secondBestDistance.toFixed(4))
+                  : 'N/A',
+              marginToSecondBest:
+                evaluation.marginToSecondBest !== undefined
+                  ? Number(evaluation.marginToSecondBest.toFixed(4))
+                  : 'N/A',
+              rejectionReason: evaluation.rejectionReason,
+              streakCount: matchHistoryRef.current.distances.length,
+            });
+          }
         }
 
         if (evaluation.candidate) {
           const match = evaluation.candidate;
+          unmatchedStreakRef.current = 0;
 
           if (matchHistoryRef.current.staffId === match.staffId) {
             matchHistoryRef.current.distances.push(match.distance);
@@ -423,6 +711,29 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             `Verifying ${match.name} (${streak}/${REQUIRED_CONSECUTIVE_FRAMES} · dist: ${match.distance.toFixed(2)})...`
           );
 
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            testedEmployeeId: tested?.staffId || match.staffId,
+            testedEmployeeName: tested?.staffName || match.name,
+            enrollmentDescriptorInfo: enrollInfo,
+            matchingDistance:
+              tested?.distance !== undefined ? tested.distance.toFixed(4) : match.distance.toFixed(4),
+            secondSampleDistance:
+              tested?.secondSampleDistance !== undefined ? tested.secondSampleDistance.toFixed(4) : 'N/A',
+            runnerUpInfo: evaluation.secondBestStaffId
+              ? `${evaluation.secondBestStaffId}: ${evaluation.secondBestDistance?.toFixed(4)} (margin ${evaluation.marginToSecondBest?.toFixed(4)})`
+              : 'none',
+            thresholdInfo: `${currentThreshold.toFixed(2)} (eff: ${(evaluation.effectiveThreshold ?? currentThreshold).toFixed(2)})`,
+            decision: streak >= REQUIRED_CONSECUTIVE_FRAMES ? 'ACCEPTED' : 'PENDING',
+            rejectionReason:
+              streak >= REQUIRED_CONSECUTIVE_FRAMES
+                ? 'NONE'
+                : `VERIFYING_STREAK_${streak}_OF_${REQUIRED_CONSECUTIVE_FRAMES}`,
+          });
+
           if (streak >= REQUIRED_CONSECUTIVE_FRAMES) {
             const distances = matchHistoryRef.current.distances;
             const meanDist = distances.reduce((a, b) => a + b, 0) / distances.length;
@@ -430,26 +741,34 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
             // Stability check across all 3 frames
             if (meanDist > currentThreshold || spread > 0.14) {
-              console.warn('[FaceAttendance Diagnostics] ⚠️ Unstable frame match rejected:', {
-                staffId: match.staffId,
-                meanDist: Number(meanDist.toFixed(4)),
-                spread: Number(spread.toFixed(4)),
-              });
+              if (import.meta.env.DEV) {
+                console.warn('[FaceAttendance Diagnostics] Unstable frame match rejected:', {
+                  staffId: match.staffId,
+                  meanDist: Number(meanDist.toFixed(4)),
+                  spread: Number(spread.toFixed(4)),
+                });
+              }
               matchHistoryRef.current = { staffId: '', distances: [] };
               setDetectionFeedback('No Face Match — Unstable scan, hold still');
+              updateDevDiag({
+                decision: 'REJECTED',
+                rejectionReason: `UNSTABLE_MULTI_FRAME (mean=${meanDist.toFixed(3)}, spread=${spread.toFixed(3)})`,
+              });
             } else {
               const verifiedMatch: MatchCandidate = {
                 ...match,
                 distance: meanDist,
               };
 
-              console.log('[FaceAttendance Diagnostics] ✅ 3-Frame Biometric Match Verified:', {
-                staffId: verifiedMatch.staffId,
-                name: verifiedMatch.name,
-                meanDistance: Number(meanDist.toFixed(4)),
-                spread: Number(spread.toFixed(4)),
-                confidencePercent: verifiedMatch.confidencePercent,
-              });
+              if (import.meta.env.DEV) {
+                console.log('[FaceAttendance Diagnostics] 3-Frame Biometric Match Verified:', {
+                  staffId: verifiedMatch.staffId,
+                  name: verifiedMatch.name,
+                  meanDistance: Number(meanDist.toFixed(4)),
+                  spread: Number(spread.toFixed(4)),
+                  confidencePercent: verifiedMatch.confidencePercent,
+                });
+              }
 
               const foundStaff = currentRoster.find((s) => s.id === verifiedMatch.staffId) || null;
               isPausedRef.current = true;
@@ -468,21 +787,42 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         } else {
           // Strict rejection: reset consecutive counter immediately on ANY non-match frame
           matchHistoryRef.current = { staffId: '', distances: [] };
+          unmatchedStreakRef.current += 1;
 
-          if (evaluation.rejectionReason === 'AMBIGUOUS_MATCH') {
-            setDetectionFeedback(
-              `No Face Match — Ambiguous (${evaluation.bestStaffName} vs ${evaluation.secondBestStaffId})`
-            );
-          } else if (evaluation.rejectionReason === 'MULTI_SAMPLE_MISMATCH') {
-            setDetectionFeedback(
-              `No Face Match — Angle mismatch (${evaluation.bestStaffName}: ${evaluation.bestDistance?.toFixed(2)}, 2nd: ${evaluation.secondSampleDistance?.toFixed(2)})`
-            );
-          } else if (evaluation.bestDistance !== undefined && evaluation.bestDistance < 0.70) {
-            setDetectionFeedback(
-              `No Face Match (${evaluation.bestStaffName}: ${evaluation.bestDistance.toFixed(2)} > max ${currentThreshold})`
-            );
-          } else {
-            setDetectionFeedback('No Face Match — Face not registered');
+          updateDevDiag({
+            facesDetected: detection.faceCount,
+            score: detection.score,
+            isCentered: detection.isCentered,
+            liveDescriptorInfo: liveInfo,
+            testedEmployeeId: tested?.staffId || evaluation.bestStaffId || 'none',
+            testedEmployeeName: tested?.staffName || evaluation.bestStaffName || '—',
+            enrollmentDescriptorInfo: enrollInfo,
+            matchingDistance:
+              tested?.distance !== undefined
+                ? tested.distance.toFixed(4)
+                : evaluation.bestDistance !== undefined
+                ? evaluation.bestDistance.toFixed(4)
+                : 'N/A',
+            secondSampleDistance:
+              tested?.secondSampleDistance !== undefined
+                ? tested.secondSampleDistance.toFixed(4)
+                : evaluation.secondSampleDistance !== undefined
+                ? evaluation.secondSampleDistance.toFixed(4)
+                : 'N/A',
+            runnerUpInfo: evaluation.secondBestStaffId
+              ? `${evaluation.secondBestStaffId}: ${evaluation.secondBestDistance?.toFixed(4)} (margin ${evaluation.marginToSecondBest?.toFixed(4)})`
+              : 'none',
+            thresholdInfo: `${currentThreshold.toFixed(2)} (eff: ${(evaluation.effectiveThreshold ?? currentThreshold).toFixed(2)})`,
+            decision: 'REJECTED',
+            rejectionReason: evaluation.rejectionReason,
+          });
+
+          setDetectionFeedback('No Face Match — Evaluating...');
+
+          // Show ONE clear Face Not Matched popup per scan attempt after consecutive rejected centered frames
+          if (unmatchedStreakRef.current >= REQUIRED_UNMATCHED_FRAMES) {
+            if (soundEnabledRef.current) playChime(false);
+            showSingleScanPopup(buildNotMatchedPopup());
           }
         }
       } catch {
@@ -499,7 +839,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
 
   // Submit attendance to backend (auto-triggered on face match, or manually on conflict override)
   const submitFaceAttendance = useCallback(async (candidate: MatchCandidate, overrideStatus = false) => {
-    if (isSubmittingRef.current) return;
+    if (isSubmittingRef.current || isClosingAfterSuccessRef.current) return;
 
     isSubmittingRef.current = true;
     setIsProcessing(true);
@@ -528,65 +868,66 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         return;
       }
 
-      if (res.duplicateBlocked) {
-        setResultMessage({
-          type: 'warning',
-          title: 'Duplicate Scan Blocked',
-          description: res.message || 'Check-in was recorded just now. Please wait before checking out.',
-        });
-        if (soundEnabledRef.current) playChime(false);
-      } else if (res.alreadyCompleted) {
-        setResultMessage({
-          type: 'info',
-          title: 'Attendance Completed Today',
-          description: res.message || `Today's attendance for ${candidate.name} is already finished.`,
-        });
+      const popup = buildAttendanceResultPopup(res, {
+        staffId: candidate.staffId,
+        name: candidate.name,
+      });
+
+      // Only after backend confirms attendance was saved (check-in or check-out):
+      // stop all camera tracks immediately, close scanner modal, and keep success popup visible in parent
+      if (popup.kind === 'match_success') {
+        isClosingAfterSuccessRef.current = true;
+        isPausedRef.current = true;
+        matchHistoryRef.current = { staffId: '', distances: [] };
+        unmatchedStreakRef.current = 0;
+        setMatchedCandidate(null);
+        setCandidateStaff(null);
+        setConflictPrompt(null);
+
         if (soundEnabledRef.current) playChime(true);
-      } else if (res.success) {
-        const actionLabel = res.actionTaken === 'check-out' ? 'Check-Out' : 'Check-In';
-        setResultMessage({
-          type: 'success',
-          title: `${actionLabel} Verified!`,
-          description: res.message || `${candidate.name} successfully recorded via face recognition.`,
-        });
+        stopCamera();
+
+        if (onAttendanceRecordedSuccessRef.current) {
+          onAttendanceRecordedSuccessRef.current(popup);
+        } else {
+          setResultPopup(popup);
+          onCloseRef.current();
+        }
+        return;
+      }
+
+      if (popup.kind === 'already_completed') {
         if (soundEnabledRef.current) playChime(true);
       } else {
-        setResultMessage({
-          type: 'warning',
-          title: 'Could Not Record',
-          description: res.message || 'An error occurred while logging attendance.',
-        });
         if (soundEnabledRef.current) playChime(false);
       }
 
-      // Clear candidate state
+      // Non-success outcomes keep scanner modal open so user can review or retry
       setMatchedCandidate(null);
       setCandidateStaff(null);
       setConflictPrompt(null);
-
-      // Auto-resume scanner after 3 seconds cooldown
-      resumeTimerRef.current = window.setTimeout(() => {
-        if (isComponentMounted.current) {
-          setResultMessage(null);
-          matchHistoryRef.current = { staffId: '', distances: [] };
-          isPausedRef.current = false;
-        }
-      }, 3000);
+      showSingleScanPopup(popup);
     } catch (err: any) {
       if (!isComponentMounted.current) return;
-      showToastRef.current(err.message || 'Network error recording attendance', 'error');
       if (soundEnabledRef.current) playChime(false);
-      isPausedRef.current = false;
-      matchHistoryRef.current = { staffId: '', distances: [] };
       setMatchedCandidate(null);
       setCandidateStaff(null);
+      setConflictPrompt(null);
+      showSingleScanPopup(
+        buildAttendanceSaveFailedPopup(
+          { staffId: candidate.staffId, name: candidate.name },
+          err?.message || 'Network or server error while saving attendance.'
+        )
+      );
     } finally {
-      isSubmittingRef.current = false;
+      if (!isClosingAfterSuccessRef.current) {
+        isSubmittingRef.current = false;
+      }
       if (isComponentMounted.current) {
         setIsProcessing(false);
       }
     }
-  }, []);
+  }, [showSingleScanPopup, stopCamera]);
 
   useEffect(() => {
     submitFaceAttendanceRef.current = submitFaceAttendance;
@@ -655,7 +996,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
                 )}
                 <span>&bull;</span>
                 <span className="text-emerald-400 font-semibold">
-                  {enrolledRoster.length} face {enrolledRoster.length === 1 ? 'template' : 'templates'} loaded
+                  {enrolledRoster.length} staff ({totalVectorCount} {totalVectorCount === 1 ? 'vector' : 'vectors'})
                 </span>
               </div>
             </div>
@@ -733,7 +1074,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
               }`}
               title={
                 autoRecord
-                  ? 'Auto-records attendance after 4 stable matching frames'
+                  ? 'Auto-records attendance after 3 stable matching frames'
                   : 'Requires manual confirmation button before recording'
               }
             >
@@ -759,37 +1100,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
         </div>
 
         {/* Modal Center Body */}
-        <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
-          {/* Result Banner (Cooldown Notice) */}
-          {resultMessage && (
-            <div
-              className={`p-4 rounded-2xl border flex items-start gap-3.5 animate-in fade-in duration-200 ${
-                resultMessage.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : resultMessage.type === 'warning'
-                  ? 'bg-amber-50 border-amber-200 text-amber-900'
-                  : 'bg-blue-50 border-blue-200 text-blue-900'
-              }`}
-            >
-              <div
-                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                  resultMessage.type === 'success'
-                    ? 'bg-emerald-600 text-white'
-                    : resultMessage.type === 'warning'
-                    ? 'bg-amber-500 text-white'
-                    : 'bg-blue-600 text-white'
-                }`}
-              >
-                <CheckCircle2 className="w-5 h-5" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <h4 className="text-sm font-bold">{resultMessage.title}</h4>
-                <p className="text-xs mt-0.5 opacity-90">{resultMessage.description}</p>
-                <p className="text-[10px] text-slate-400 mt-1">Resuming camera scanner automatically...</p>
-              </div>
-            </div>
-          )}
-
+        <div className="p-5 sm:p-6 space-y-4 overflow-y-auto relative">
           {/* Conflict Confirmation Alert (if marked absent/leave) */}
           {conflictPrompt && (
             <div className="p-4 bg-amber-50 border border-amber-300 rounded-2xl space-y-3 animate-in fade-in">
@@ -826,7 +1137,7 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
           )}
 
           {/* Candidate Matched Confirmation / Auto-Recording Panel */}
-          {matchedCandidate && candidateStaff && !conflictPrompt && !resultMessage && (
+          {matchedCandidate && candidateStaff && !conflictPrompt && !resultPopup && (
             <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-teal-50 to-white border-2 border-emerald-400/80 rounded-2xl shadow-md space-y-3 animate-in fade-in zoom-in-95 duration-150">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100/90 px-2.5 py-0.5 rounded-full border border-emerald-200 inline-flex items-center gap-1">
@@ -926,8 +1237,82 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             )}
           </div>
 
+          {/* API Error notice if roster fetch failed */}
+          {rosterError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="truncate">
+                  Failed to fetch enrolled templates: <strong>{rosterError}</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => loadRoster(selectedBranchId)}
+                className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-lg text-[11px] shrink-0 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
+          {/* Development-only Live Biometric Diagnostic Panel */}
+          {import.meta.env.DEV && (
+            <div className="p-3 bg-slate-950 text-slate-200 rounded-2xl border border-slate-800 font-mono text-[10px] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                <span className="text-indigo-300 font-bold uppercase tracking-wider">
+                  DEV DIAGNOSTICS (NO RAW BIOMETRICS LOGGED)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400">Test Employee:</span>
+                  <select
+                    value={testedStaffId}
+                    onChange={(e) => setTestedStaffId(e.target.value)}
+                    className="bg-slate-900 border border-slate-700 text-emerald-300 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                  >
+                    <option value="AUTO">AUTO (Best Candidate)</option>
+                    {enrolledRoster.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.id} — {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
+                <div>Models: <span className="text-emerald-400">{devDiagnostics.modelStatus}</span></div>
+                <div>Camera: <span className="text-emerald-400">{devDiagnostics.cameraStatus}</span></div>
+                <div>Faces Detected: <span className="text-sky-300">{devDiagnostics.facesDetected} (score {devDiagnostics.score.toFixed(3)}, centered={String(devDiagnostics.isCentered)})</span></div>
+                <div>Templates Retrieved: <span className="text-sky-300">{devDiagnostics.enrolledCount} staff ({devDiagnostics.enrolledVectorCount} vectors)</span></div>
+                <div>Selected Branch ID: <span className="text-amber-300">{devDiagnostics.branchId}</span></div>
+                <div>Tested Staff ID: <span className="text-amber-300">{devDiagnostics.testedEmployeeId} ({devDiagnostics.testedEmployeeName})</span></div>
+                <div>Enrolled Desc: <span className="text-emerald-300">{devDiagnostics.enrollmentDescriptorInfo}</span></div>
+                <div>Live Desc: <span className="text-emerald-300">{devDiagnostics.liveDescriptorInfo}</span></div>
+                <div>Match Distance: <span className="text-white font-bold">{devDiagnostics.matchingDistance}</span> <span className="text-slate-400">(2nd pose: {devDiagnostics.secondSampleDistance})</span></div>
+                <div>Threshold: <span className="text-slate-300">{devDiagnostics.thresholdInfo}</span></div>
+                <div>Runner-up: <span className="text-slate-400">{devDiagnostics.runnerUpInfo}</span></div>
+                <div>
+                  Decision:{' '}
+                  <span
+                    className={
+                      devDiagnostics.decision === 'ACCEPTED'
+                        ? 'text-emerald-400 font-bold'
+                        : devDiagnostics.decision === 'REJECTED'
+                        ? 'text-rose-400 font-bold'
+                        : 'text-amber-300 font-bold'
+                    }
+                  >
+                    {devDiagnostics.decision}
+                  </span>{' '}
+                  <span className="text-rose-300">[{devDiagnostics.rejectionReason}]</span>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Helper notice at bottom */}
-          {enrolledRoster.length === 0 && !isLoadingRoster && (
+          {!rosterError && enrolledRoster.length === 0 && !isLoadingRoster && (
             <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
@@ -936,6 +1321,15 @@ export const FaceAttendanceModal: React.FC<FaceAttendanceModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* Dedicated Scan Result Popup Overlay for in-scanner retry / duplicate / save-error outcomes */}
+        {resultPopup && (
+          <FaceScanResultPopup
+            popup={resultPopup}
+            onClose={closeResultPopup}
+            footerNote={`Closes automatically in ${Math.round(POPUP_AUTO_CLOSE_MS / 1000)}s · Scanner paused while viewing`}
+          />
+        )}
       </div>
     </div>
   );

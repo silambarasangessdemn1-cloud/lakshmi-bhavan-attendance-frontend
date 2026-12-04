@@ -105,6 +105,7 @@ export interface EnrolledFaceStaff {
 export interface FaceMarkResult {
   success: boolean;
   actionTaken?: 'check-in' | 'check-out' | 'none';
+  recordedTime?: string;
   alreadyCompleted?: boolean;
   conflict?: boolean;
   duplicateBlocked?: boolean;
