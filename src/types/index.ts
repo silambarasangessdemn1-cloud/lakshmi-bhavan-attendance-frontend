@@ -54,8 +54,6 @@ export interface User {
   updatedAt?: string;
 }
 
-export type FaceEnrollmentStatus = 'not_enrolled' | 'pending_reenrollment' | 'enrolled';
-
 export interface StaffMember {
   id: string; // e.g. "EMP-001" or "ST001"
   name: string;
@@ -72,11 +70,7 @@ export interface StaffMember {
   monthlyLoanDeduction?: number; // Automatic monthly repayment collected from salary
   autoLoanDeduct?: boolean; // Whether repayment is automatically collected from overall monthly salary
   photo?: string; // Base64 data URL
-  faceEnrolled?: boolean; // Whether current InsightFace profile is registered
-  faceEnrollmentStatus?: FaceEnrollmentStatus;
-  faceModelName?: string;
-  faceModelVersion?: string;
-  faceTemplateCount?: number;
+  biometricUserId?: string; // Numeric User ID on eSSL / ZKTeco fingerprint machine
   aadhaarNumber?: string; // 12-digit Aadhaar Card Number
   aadhaarCard?: string; // Cloudinary URL or fallback image
   notes?: string;
@@ -93,39 +87,32 @@ export interface AttendanceRecord {
   inTime?: string; // e.g. "09:00"
   outTime?: string; // e.g. "18:00"
   ot: number; // OT hours (0, 0.5, 1, 1.5, etc.)
-  verificationMode?: 'manual' | 'face'; // How attendance was marked
+  verificationMode?: 'manual' | 'face' | 'biometric'; // How attendance was marked
   notes?: string;
 }
 
-export interface FaceChallenge {
-  nonce: string;
-  challengeType: 'blink' | 'micro_turn';
-  expiresInMs: number;
-  activeEnrolledCount: number;
-  pendingReenrollmentCount: number;
-  modelName: string;
-  modelVersion: string;
+export interface BiometricDevice {
+  deviceSn: string;
+  name: string;
+  branchId?: string;
+  ipAddress?: string;
+  port: number;
+  status: 'online' | 'offline' | 'unknown';
+  lastSyncAt?: string;
+  lastSyncCount: number;
+  totalPunchesSynced: number;
+  lastError?: string;
 }
 
-export interface FaceMarkResult {
-  success: boolean;
-  matched?: boolean;
-  similarity?: number;
-  rejectionReason?: string;
-  actionTaken?: 'check-in' | 'check-out' | 'none';
-  recordedTime?: string;
-  alreadyCompleted?: boolean;
-  conflict?: boolean;
-  duplicateBlocked?: boolean;
-  currentStatus?: string;
-  message?: string;
-  data?: AttendanceRecord;
-  staff?: {
-    id: string;
-    name: string;
-    designation: string;
-    photo?: string;
-  };
+export interface BiometricSyncResult {
+  deviceSn: string;
+  received: number;
+  inserted: number;
+  duplicates: number;
+  invalid: number;
+  updatedAttendance: number;
+  unmatchedUsers: string[];
+  lastSyncAt?: string;
 }
 
 export type PaymentMethod = 'Bank Transfer' | 'Cash' | 'UPI' | 'Cheque' | 'Split';

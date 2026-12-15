@@ -14,11 +14,9 @@ import {
   X,
   Sparkles,
   Loader2,
-  ScanFace,
+  Fingerprint,
 } from 'lucide-react';
-import { FaceAttendanceModal } from './FaceAttendanceModal';
-import { FaceScanResultPopup } from './FaceScanResultPopup';
-import { FaceScanPopupState } from '../utils/faceAttendanceFeedback';
+import { BiometricSyncModal } from './BiometricSyncModal';
 import { useStaff } from '../context/StaffContext';
 import { AttendanceRecord, AttendanceStatus } from '../types';
 import { StaffAvatar } from './StaffAvatar';
@@ -49,8 +47,7 @@ export const AttendanceView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<AttendanceStatus | 'all'>('all');
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
-  const [isFaceAttendanceOpen, setIsFaceAttendanceOpen] = useState<boolean>(false);
-  const [faceResultPopup, setFaceResultPopup] = useState<FaceScanPopupState | null>(null);
+  const [isBiometricSyncOpen, setIsBiometricSyncOpen] = useState<boolean>(false);
 
   // Draft attendance state for selectedDate (NOT automatic save)
   const [draftRecords, setDraftRecords] = useState<Record<string, AttendanceRecord>>({});
@@ -452,15 +449,12 @@ export const AttendanceView: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between md:justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => {
-                  setFaceResultPopup(null);
-                  setIsFaceAttendanceOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 rounded-lg transition-all whitespace-nowrap shadow-xs shadow-indigo-600/20 cursor-pointer"
-                title="Scan faces using webcam to mark attendance"
+                onClick={() => setIsBiometricSyncOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 rounded-lg transition-all whitespace-nowrap shadow-xs shadow-emerald-600/20 cursor-pointer"
+                title="View eSSL fingerprint machine sync status or upload USB attendance log"
               >
-                <ScanFace className="w-3.5 h-3.5 text-indigo-200" />
-                <span>Face Recognition Attendance</span>
+                <Fingerprint className="w-3.5 h-3.5 text-emerald-100" />
+                <span>Fingerprint Sync</span>
               </button>
 
               <button
@@ -990,26 +984,11 @@ export const AttendanceView: React.FC = () => {
         </div>
       )}
 
-      {/* Face Recognition Attendance Modal */}
-      {isFaceAttendanceOpen && (
-        <FaceAttendanceModal
-          isOpen={isFaceAttendanceOpen}
-          onClose={() => setIsFaceAttendanceOpen(false)}
-          selectedDate={selectedDate}
-          onAttendanceRecordedSuccess={(popup) => {
-            setIsFaceAttendanceOpen(false);
-            setFaceResultPopup(popup);
-          }}
-        />
-      )}
-
-      {/* Persistent Success Popup shown after scanner modal and webcam close */}
-      {faceResultPopup && (
-        <FaceScanResultPopup
-          popup={faceResultPopup}
-          onClose={() => setFaceResultPopup(null)}
-        />
-      )}
+      {/* Fingerprint / Biometric Machine Sync Modal */}
+      <BiometricSyncModal
+        isOpen={isBiometricSyncOpen}
+        onClose={() => setIsBiometricSyncOpen(false)}
+      />
     </div>
   );
 };

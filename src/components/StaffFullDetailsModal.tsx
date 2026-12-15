@@ -27,7 +27,7 @@ import {
   FileText,
   ExternalLink,
   ArrowRightLeft,
-  ScanFace,
+  Fingerprint,
 } from 'lucide-react';
 import { StaffMember, PayrollCalculation } from '../types';
 import { useStaff } from '../context/StaffContext';
@@ -35,7 +35,6 @@ import { StaffAvatar } from './StaffAvatar';
 import { StaffLedgerSheet } from './StaffLedgerSheet';
 import { PayslipPrintModal } from './PayslipPrintModal';
 import { AdvanceLoanModal } from './AdvanceLoanModal';
-import { FaceRegistrationModal } from './FaceRegistrationModal';
 import {
   formatCurrency,
   formatDatePretty,
@@ -87,7 +86,6 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
   const [advanceModalType, setAdvanceModalType] = useState<'advance' | 'advance_repay'>('advance');
   const [isLoanModalOpen, setIsLoanModalOpen] = useState(false);
   const [loanModalType, setLoanModalType] = useState<'loan_issue' | 'loan_repay'>('loan_issue');
-  const [isFaceModalOpen, setIsFaceModalOpen] = useState(false);
 
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -242,17 +240,24 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
 
               <button
                 type="button"
-                onClick={() => setIsFaceModalOpen(true)}
+                onClick={() => {
+                  onClose();
+                  onEditStaff(staff);
+                }}
                 className={`px-2.5 py-1.5 rounded-xl transition-all shadow-xs cursor-pointer flex items-center gap-1.5 text-xs font-bold ${
-                  currentStaff.faceEnrolled
+                  currentStaff.biometricUserId
                     ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 border border-emerald-400/40'
                     : 'bg-white/10 hover:bg-white/20 text-slate-300 hover:text-white border border-white/20'
                 }`}
-                title={currentStaff.faceEnrolled ? 'Face Registered (Click to Manage)' : 'Register Face Biometrics'}
+                title={
+                  currentStaff.biometricUserId
+                    ? `Mapped to eSSL Machine ID #${currentStaff.biometricUserId} (Click to Edit)`
+                    : 'Set Biometric Machine ID in Edit Staff'
+                }
               >
-                <ScanFace className="w-3.5 h-3.5 text-emerald-400" />
+                <Fingerprint className="w-3.5 h-3.5 text-emerald-400" />
                 <span className="hidden sm:inline">
-                  {currentStaff.faceEnrolled ? 'Face Enrolled' : 'Register Face'}
+                  {currentStaff.biometricUserId ? `FP ID: ${currentStaff.biometricUserId}` : 'Map FP ID'}
                 </span>
               </button>
 
@@ -949,15 +954,6 @@ export const StaffFullDetailsModal: React.FC<StaffFullDetailsModalProps> = ({
           staff={staff}
           defaultType={loanModalType}
           mode="loan"
-        />
-      )}
-
-      {/* Face Registration Modal */}
-      {isFaceModalOpen && (
-        <FaceRegistrationModal
-          isOpen={isFaceModalOpen}
-          onClose={() => setIsFaceModalOpen(false)}
-          staff={currentStaff}
         />
       )}
 

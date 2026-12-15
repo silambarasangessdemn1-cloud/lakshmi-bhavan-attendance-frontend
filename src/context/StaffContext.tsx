@@ -7,7 +7,7 @@ import {
   PayrollCalculation,
   LoanAdvanceEntry,
   TransferRequest,
-  FaceMarkResult,
+  BiometricSyncResult,
 } from '../types';
 import { defaultCompanySettings } from '../utils/companyDefaults';
 import { getCurrentMonth } from '../utils/formatters';
@@ -48,26 +48,11 @@ interface StaffContextType {
   replaceDateAttendance: (date: string, records: AttendanceRecord[]) => Promise<void>;
   markAllPresentForDate: (date: string) => Promise<void>;
   deleteAttendance: (staffId: string, date: string) => Promise<void>;
-  verifyFaceAttendance: (params: {
-    imageBase64: string;
+  importBiometricUsbLog: (payload: {
+    deviceSn?: string;
     branchId?: string;
-    action?: 'auto' | 'check-in' | 'check-out';
-    overrideStatus?: boolean;
-    challengeNonce: string;
-    challengeVerified: boolean;
-  }) => Promise<FaceMarkResult>;
-  enrollStaffFace: (
-    staffId: string,
-    images: string[]
-  ) => Promise<{
-    success: boolean;
-    message?: string;
-    verifiedCount?: number;
-    branchId?: string;
-    modelName?: string;
-    modelVersion?: string;
-  }>;
-  deleteStaffFace: (staffId: string) => Promise<{ success: boolean; message?: string }>;
+    rawText: string;
+  }) => Promise<BiometricSyncResult>;
   getAttendanceForStaffAndMonth: (staffId: string, month: string) => AttendanceRecord[];
   getAttendanceForDate: (date: string) => AttendanceRecord[];
 
@@ -474,124 +459,20 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const verifyFaceAttendance = async (params: {
-    imageBase64: string;
+  const importBiometricUsbLog = async (payload: {
+    deviceSn?: string;
     branchId?: string;
-    action?: 'auto' | 'check-in' | 'check-out';
-    overrideStatus?: boolean;
-    challengeNonce: string;
-    challengeVerified: boolean;
-  }): Promise<FaceMarkResult> => {
-    try {
-      const res = await api.verifyFaceAttendance(params);
-      if (res.success && res.data) {
-        const updatedRecord = res.data;
-        setAttendance((prev) => {
-          const idx = prev.findIndex(
-            (a) => a.staffId === updatedRecord.staffId && a.date === updatedRecord.date
-          );
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = updatedRecord;
-            return next;
-          }
-          return [...prev, updatedRecord];
-        });
-      }
-      return res;
-    } catch (err: any) {
-      return {
-        success: false,
-        matched: false,
-        message: err.message || 'Failed to verify face attendance',
-      };
-    }
-  };
-
-  const enrollStaffFace = async (
-    staffId: string,
-    images: string[]
-  ): Promise<{
-    success: boolean;
-    message?: string;
-    verifiedCount?: number;
-    branchId?: string;
-    modelName?: string;
-    modelVersion?: string;
-  }> => {
-    try {
-      if (!Array.isArray(images) || images.length === 0) {
-        return {
-          success: false,
-          message: 'At least one valid captured image is required.',
-        };
-      }
-
-      const saved = await api.enrollStaffFace(staffId, images);
-      if (!saved || !saved.faceEnrolled) {
-        return {
-          success: false,
-          message: 'Backend did not confirm InsightFace enrollment.',
-        };
-      }
-
-      const normalizedTargetId = staffId.trim().toLowerCase();
-      setStaff((prev) =>
-        prev.map((s) =>
-          s.id.trim().toLowerCase() === normalizedTargetId
-            ? {
-                ...s,
-                faceEnrolled: true,
-                faceEnrollmentStatus: 'enrolled',
-                faceModelName: saved.faceModelName || s.faceModelName,
-                faceModelVersion: saved.faceModelVersion || s.faceModelVersion,
-                faceTemplateCount: saved.templateCount || images.length,
-              }
-            : s
-        )
-      );
-      showToast(
-        `Face enrolled (${saved.templateCount || images.length} sample${(saved.templateCount || images.length) > 1 ? 's' : ''})`,
-        'success',
-        'Face Registration'
-      );
-      return {
-        success: true,
-        verifiedCount: saved.templateCount || images.length,
-        branchId: saved.branchId || '',
-        modelName: saved.faceModelName,
-        modelVersion: saved.faceModelVersion,
-      };
-    } catch (err: any) {
-      showToast(err.message || 'Failed to enroll face', 'error', 'Face Registration');
-      return { success: false, message: err.message };
-    }
-  };
-
-  const deleteStaffFace = async (staffId: string): Promise<{ success: boolean; message?: string }> => {
-    try {
-      await api.deleteStaffFace(staffId);
-      const normalizedTargetId = staffId.trim().toLowerCase();
-      setStaff((prev) =>
-        prev.map((s) =>
-          s.id.trim().toLowerCase() === normalizedTargetId
-            ? {
-                ...s,
-                faceEnrolled: false,
-                faceEnrollmentStatus: 'not_enrolled',
-                faceModelName: '',
-                faceModelVersion: '',
-                faceTemplateCount: 0,
-              }
-            : s
-        )
-      );
-      showToast('Face registration removed', 'info', 'Face Registration');
-      return { success: true };
-    } catch (err: any) {
-      showToast(err.message || 'Failed to delete face registration', 'error', 'Face Registration');
-      return { success: false, message: err.message };
-    }
+    rawText: string;
+  }): Promise<BiometricSyncResult> => {
+    const result = await api.importBiometricUsbLog(payload);
+    const latestAttendance = await api.getAttendance();
+    setAttendance(latestAttendance);
+    showToast(
+      `Imported ${result.inserted} new punch${result.inserted === 1 ? '' : 'es'} (${result.updatedAttendance} attendance record${result.updatedAttendance === 1 ? '' : 's'} updated)`,
+      'success',
+      'Fingerprint Sync'
+    );
+    return result;
   };
 
   const getAttendanceForStaffAndMonth = (staffId: string, month: string): AttendanceRecord[] => {
@@ -961,9 +842,7 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         replaceDateAttendance,
         markAllPresentForDate,
         deleteAttendance,
-        verifyFaceAttendance,
-        enrollStaffFace,
-        deleteStaffFace,
+        importBiometricUsbLog,
         getAttendanceForStaffAndMonth,
         getAttendanceForDate,
         addLoanAdvance,

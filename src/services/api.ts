@@ -7,8 +7,8 @@ import {
   Branch,
   User,
   TransferRequest,
-  FaceChallenge,
-  FaceMarkResult,
+  BiometricDevice,
+  BiometricSyncResult,
 } from '../types';
 
 // Centralized API base URL pointing to local Express backend on port 5050
@@ -241,52 +241,35 @@ export const api = {
     });
   },
 
-  getFaceChallenge: async (branchId?: string): Promise<FaceChallenge> => {
-    const query = new URLSearchParams();
-    if (branchId && branchId !== 'all') query.set('branchId', branchId);
-    const qs = query.toString() ? `?${query.toString()}` : '';
-    const res = await request<ApiResponse<FaceChallenge>>(`/staff/face-challenge${qs}`);
-    return res.data!;
+  // Biometric Fingerprint Device & Sync
+  getBiometricDevices: async (): Promise<BiometricDevice[]> => {
+    const res = await request<ApiResponse<BiometricDevice[]>>('/biometric/devices');
+    return res.data || [];
   },
 
-  enrollStaffFace: async (
-    id: string,
-    images: string[]
-  ): Promise<{
-    id: string;
+  upsertBiometricDevice: async (payload: {
+    deviceSn: string;
     name?: string;
     branchId?: string;
-    faceEnrolled: boolean;
-    faceEnrollmentStatus?: 'enrolled';
-    faceModelName?: string;
-    faceModelVersion?: string;
-    templateCount?: number;
-  }> => {
-    const res = await request<
-      ApiResponse<{
-        id: string;
-        name?: string;
-        branchId?: string;
-        faceEnrolled: boolean;
-        faceEnrollmentStatus?: 'enrolled';
-        faceModelName?: string;
-        faceModelVersion?: string;
-        templateCount?: number;
-      }>
-    >(`/staff/${encodeURIComponent(id)}/enroll-face`, {
+    ipAddress?: string;
+    port?: number;
+  }): Promise<BiometricDevice> => {
+    const res = await request<ApiResponse<BiometricDevice>>('/biometric/devices', {
       method: 'POST',
-      body: JSON.stringify({ images }),
+      body: JSON.stringify(payload),
     });
     return res.data!;
   },
 
-  deleteStaffFace: async (id: string): Promise<{ id: string; faceEnrolled: boolean }> => {
-    const res = await request<ApiResponse<{ id: string; faceEnrolled: boolean }>>(
-      `/staff/${encodeURIComponent(id)}/enroll-face`,
-      {
-        method: 'DELETE',
-      }
-    );
+  importBiometricUsbLog: async (payload: {
+    deviceSn?: string;
+    branchId?: string;
+    rawText: string;
+  }): Promise<BiometricSyncResult> => {
+    const res = await request<ApiResponse<BiometricSyncResult>>('/biometric/import-usb', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
     return res.data!;
   },
 
@@ -377,53 +360,6 @@ export const api = {
     await request<ApiResponse>(`/attendance?${query.toString()}`, {
       method: 'DELETE',
     });
-  },
-
-  verifyFaceAttendance: async (params: {
-    imageBase64: string;
-    branchId?: string;
-    action?: 'auto' | 'check-in' | 'check-out';
-    overrideStatus?: boolean;
-    challengeNonce: string;
-    challengeVerified: boolean;
-  }): Promise<FaceMarkResult> => {
-    const token = getAuthToken();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const response = await fetch(`${API_BASE}/attendance/face-verify`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        imageBase64: params.imageBase64,
-        branchId: params.branchId || 'all',
-        action: params.action || 'auto',
-        overrideStatus: Boolean(params.overrideStatus),
-        challengeNonce: params.challengeNonce,
-        challengeVerified: Boolean(params.challengeVerified),
-      }),
-    });
-
-    const data: FaceMarkResult = await response.json().catch(() => ({
-      success: false,
-      matched: false,
-      message: `HTTP Error ${response.status}`,
-    }));
-
-    // Preserve structured conflict (409), duplicate debounce (400), and unmatched notices
-    if (response.status === 409 || response.status === 400) {
-      return data;
-    }
-
-    if (!response.ok) {
-      throw new Error(data.message || `HTTP Error ${response.status}`);
-    }
-
-    return data;
   },
 
   // Loans & Advances

@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2, ScanFace } from 'lucide-react';
-import { FaceRegistrationModal } from './FaceRegistrationModal';
+import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2, Fingerprint } from 'lucide-react';
 import { StaffMember } from '../types';
 import { useStaff } from '../context/StaffContext';
 import { useAuth } from '../context/AuthContext';
@@ -25,7 +24,6 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
   const aadhaarFileInputRef = useRef<HTMLInputElement>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState<boolean>(false);
   const [uploadingAadhaar, setUploadingAadhaar] = useState<boolean>(false);
-  const [isFaceRegOpen, setIsFaceRegOpen] = useState<boolean>(false);
 
   const defaultBranchId =
     (isBranchAdmin ? user?.branchId : activeBranchId !== 'all' ? activeBranchId : branches[0]?.id) || '';
@@ -47,6 +45,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
     aadhaarCard: '',
     notes: '',
     photo: '',
+    biometricUserId: '',
     joiningDate: getTodayDateString(),
     status: 'active',
   });
@@ -58,6 +57,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       setFormData({
         ...staffToEdit,
         branchId: staffToEdit.branchId || defaultBranchId,
+        biometricUserId: staffToEdit.biometricUserId || '',
         monthlyLoanDeduction: staffToEdit.monthlyLoanDeduction || 0,
         autoLoanDeduct: staffToEdit.autoLoanDeduct !== false,
       });
@@ -81,6 +81,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
         aadhaarCard: '',
         notes: '',
         photo: '',
+        biometricUserId: '',
         joiningDate: getTodayDateString(),
         status: 'active',
       });
@@ -93,12 +94,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       if (e.key === 'Escape' && isOpen) onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
-    const liveEditStaff = staffToEdit
-    ? staff.find((s) => s.id === staffToEdit.id) || staffToEdit
-    : null;
-  const isEditFaceEnrolled = Boolean(liveEditStaff?.faceEnrolled ?? formData.faceEnrolled);
-
-  return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -263,11 +259,6 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
     }
   };
 
-  const liveEditStaff = staffToEdit
-    ? staff.find((s) => s.id === staffToEdit.id) || staffToEdit
-    : null;
-  const isEditFaceEnrolled = Boolean(liveEditStaff?.faceEnrolled ?? formData.faceEnrolled);
-
   return (
     <div
       onClick={(e) => {
@@ -371,34 +362,20 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                 JPG, PNG or WEBP up to 10MB. Stored directly on Cloudinary.
               </p>
 
-              {staffToEdit ? (
-                <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-200/80">
-                  <button
-                    type="button"
-                    onClick={() => setIsFaceRegOpen(true)}
-                    className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
-                      isEditFaceEnrolled
-                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <ScanFace className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>
-                      {isEditFaceEnrolled ? 'Face Registered (Manage)' : 'Register Face Biometrics'}
-                    </span>
-                  </button>
-                  {isEditFaceEnrolled && (
-                    <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider">
-                      &bull; Biometrics Active
-                    </span>
-                  )}
+              <div className="mt-2.5 pt-2.5 border-t border-slate-200/80 flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                  <Fingerprint className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>Biometric Machine ID:</span>
                 </div>
-              ) : (
-                <p className="text-[11px] text-slate-500 mt-1.5 pt-1.5 border-t border-slate-200/70 flex items-center gap-1.5">
-                  <ScanFace className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  <span>Save this employee first, then open their profile or Edit to register Face Biometrics.</span>
-                </p>
-              )}
+                <input
+                  type="text"
+                  value={formData.biometricUserId || ''}
+                  onChange={(e) => setFormData({ ...formData, biometricUserId: e.target.value.trimStart() })}
+                  onBlur={(e) => setFormData({ ...formData, biometricUserId: e.target.value.trim() })}
+                  placeholder="e.g. 1, 2, 15 (from eSSL X2008)"
+                  className="px-2.5 py-1 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:ring-2 focus:ring-emerald-500 outline-none w-52"
+                />
+              </div>
             </div>
           </div>
 
@@ -959,21 +936,6 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
           </div>
         </form>
       </div>
-
-      {/* Face Registration Modal */}
-      {isFaceRegOpen && liveEditStaff && (
-        <FaceRegistrationModal
-          isOpen={isFaceRegOpen}
-          onClose={() => setIsFaceRegOpen(false)}
-          staff={liveEditStaff}
-          onSuccess={() => {
-            setFormData((prev) => ({ ...prev, faceEnrolled: true }));
-          }}
-          onDeleted={() => {
-            setFormData((prev) => ({ ...prev, faceEnrolled: false }));
-          }}
-        />
-      )}
     </div>
   );
 };
