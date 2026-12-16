@@ -11,12 +11,31 @@ import {
   BiometricSyncResult,
 } from '../types';
 
-// Centralized API base URL pointing to local Express backend on port 5050
-const DEFAULT_API_BASE = 'https://lakshmi-bhavan-attendance-backend.onrender.com/api';
+// Centralized API base URL pointing to production Hostinger VPS backend
+const DEFAULT_API_BASE = 'https://backendapi.shreelakshmibhavan.in/api';
 // const DEFAULT_API_BASE = 'http://localhost:5050/api';
 const RAW_API_BASE = (import.meta.env.VITE_API_URL as string) || DEFAULT_API_BASE;
 
-export const API_BASE = RAW_API_BASE.replace(/\/+$/, '');
+function normalizeApiBase(rawBase: string): string {
+  const trimmed = rawBase.trim().replace(/\/+$/, '');
+  return trimmed.replace(/(\/api)+$/i, '/api');
+}
+
+export const API_BASE = normalizeApiBase(RAW_API_BASE);
+
+export function buildApiUrl(endpoint: string): string {
+  let normalizedEndpoint = endpoint.trim();
+  if (!normalizedEndpoint.startsWith('/')) {
+    normalizedEndpoint = `/${normalizedEndpoint}`;
+  }
+  if (API_BASE.endsWith('/api') && (normalizedEndpoint === '/api' || normalizedEndpoint.startsWith('/api/'))) {
+    normalizedEndpoint = normalizedEndpoint.slice(4) || '/';
+  }
+  const [pathPart, queryPart] = normalizedEndpoint.split('?');
+  const cleanPath = pathPart.replace(/\/{2,}/g, '/');
+  const suffix = cleanPath === '/' ? '' : cleanPath;
+  return queryPart !== undefined ? `${API_BASE}${suffix}?${queryPart}` : `${API_BASE}${suffix}`;
+}
 
 export const TOKEN_KEY = 'staffpay_pro_jwt_token';
 
@@ -53,7 +72,7 @@ interface ApiResponse<T = any> {
 }
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const url = `${API_BASE}${endpoint}`;
+  const url = buildApiUrl(endpoint);
   const token = getAuthToken();
 
   const headers: Record<string, string> = {
@@ -464,7 +483,7 @@ export const api = {
 
     if (typeof file === 'string') {
       // Base64 or Data URI
-      const res = await fetch(`${API_BASE}/upload`, {
+      const res = await fetch(buildApiUrl('/upload'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -480,7 +499,7 @@ export const api = {
       // Multipart FormData
       const formData = new FormData();
       formData.append('file', file);
-      const res = await fetch(`${API_BASE}/upload`, {
+      const res = await fetch(buildApiUrl('/upload'), {
         method: 'POST',
         headers, // fetch will automatically set multipart/form-data boundary
         body: formData,
