@@ -12,7 +12,7 @@ import {
 import { defaultCompanySettings } from '../utils/companyDefaults';
 import { getCurrentMonth } from '../utils/formatters';
 import { ToastMessage, ToastType } from '../components/ToastNotification';
-import { api } from '../services/api';
+import { api, getAuthToken } from '../services/api';
 
 interface StaffContextType {
   staff: StaffMember[];
@@ -226,6 +226,46 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     refreshData();
   }, [refreshData, activeBranchId]);
+
+  // Periodically refresh attendance so live biometric machine punches appear without manual reload
+  useEffect(() => {
+    if (!isBackendConnected) return;
+
+    let cancelled = false;
+    let inFlight = false;
+
+    const syncLatestAttendance = async () => {
+      if (cancelled || inFlight || !getAuthToken()) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      inFlight = true;
+      try {
+        const latestAttendance = await api.getAttendance();
+        if (!cancelled && Array.isArray(latestAttendance)) {
+          setAttendance(latestAttendance);
+        }
+      } catch {
+        // Ignore transient background polling errors
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const intervalId = window.setInterval(syncLatestAttendance, 30_000);
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncLatestAttendance();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+    };
+  }, [isBackendConnected, activeBranchId]);
 
   // Staff helpers
   const getStaff = (id: string) => staff.find((s) => s.id === id);
