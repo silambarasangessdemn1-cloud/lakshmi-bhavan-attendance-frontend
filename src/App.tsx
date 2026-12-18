@@ -88,7 +88,7 @@ const MainLayout: React.FC = () => {
   return (
     <div className="min-h-screen bg-slate-50/70 flex flex-col font-sans relative selection:bg-emerald-500 selection:text-white">
       {/* Subtle top ambient lighting glow */}
-      <div className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-full max-w-7xl h-64 bg-gradient-to-b from-emerald-500/5 via-teal-500/5 to-transparent blur-3xl -z-10" />
+      <div className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 w-full max-w-[1600px] h-64 bg-gradient-to-b from-emerald-500/5 via-teal-500/5 to-transparent blur-3xl -z-10" />
 
       {/* Top Header Application & Navigation Bar */}
       <Header
@@ -111,7 +111,7 @@ const MainLayout: React.FC = () => {
       )}
 
       {/* Main Workspace (Initial Home View is Staff List) */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-8 transition-all">
+      <main className="flex-1 max-w-[1600px] w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-8 transition-all">
         {activeTab === 'staff' && (
           <StaffDirectoryView
             onEditStaff={handleEditStaff}
@@ -139,7 +139,7 @@ const MainLayout: React.FC = () => {
 
       {/* Modern Clean Footer */}
       <footer className="no-print mt-auto border-t border-slate-200/80 bg-white/80 backdrop-blur-md py-4">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-center text-xs text-slate-400">
+        <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-center text-xs text-slate-400">
           <span>© {new Date().getFullYear()} {settings.companyName ? (settings.companyName.includes('MSS') ? settings.companyName : `MSS ${settings.companyName}`) : 'MSS Shree Lakshmi Bhavan'}. All rights reserved.</span>
         </div>
       </footer>

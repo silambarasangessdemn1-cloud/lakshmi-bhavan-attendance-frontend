@@ -18,9 +18,12 @@ import {
 } from 'lucide-react';
 import { BiometricSyncModal } from './BiometricSyncModal';
 import { useStaff } from '../context/StaffContext';
-import { AttendanceRecord, AttendanceStatus } from '../types';
+import { StaffMember, AttendanceRecord, AttendanceStatus, StaffCategory } from '../types';
 import { StaffAvatar } from './StaffAvatar';
-import { NumberStepper } from './NumberStepper';
+import {
+  computeDayTimingAndDeduction,
+  formatDurationShort,
+} from '../utils/attendanceTiming';
 import {
   getTodayDateString,
   formatDatePretty,
@@ -46,7 +49,12 @@ export const AttendanceView: React.FC = () => {
   const [selectedDate, setSelectedDate] = useState<string>(getTodayDateString());
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<AttendanceStatus | 'all'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<StaffCategory | 'all'>('all');
   const [saveSuccessNotice, setSaveSuccessNotice] = useState<string | null>(null);
+  const [previousMarkAllSnapshot, setPreviousMarkAllSnapshot] = useState<{
+    date: string;
+    records: AttendanceRecord[];
+  } | null>(null);
   const [isBiometricSyncOpen, setIsBiometricSyncOpen] = useState<boolean>(false);
 
   // Draft attendance state for selectedDate (NOT automatic save)
@@ -83,6 +91,9 @@ export const AttendanceView: React.FC = () => {
   const filteredStaff = useMemo(() => {
     const q = searchTerm.toLowerCase().trim();
     return activeStaff.filter((s) => {
+      if (categoryFilter !== 'all' && s.category !== categoryFilter) {
+        return false;
+      }
       // Status filter
       if (statusFilter !== 'all') {
         const record = draftRecords[s.id];
@@ -93,10 +104,11 @@ export const AttendanceView: React.FC = () => {
       return (
         s.name.toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
-        s.designation.toLowerCase().includes(q)
+        s.designation.toLowerCase().includes(q) ||
+        (s.category || '').toLowerCase().includes(q)
       );
     });
-  }, [activeStaff, searchTerm, statusFilter, draftRecords]);
+  }, [activeStaff, searchTerm, statusFilter, categoryFilter, draftRecords]);
 
   // Compute stats from current draft records for instant responsive feedback
   const dayRecordsList = useMemo(() => {
@@ -228,30 +240,15 @@ export const AttendanceView: React.FC = () => {
     setHasUnsavedChanges(true);
   };
 
-  const handleOtChange = (staffId: string, ot: number) => {
-    setDraftRecords((prev) => {
-      const existing = prev[staffId];
-      const nextStatus = existing?.status || 'present';
-      return {
-        ...prev,
-        [staffId]: {
-          id: existing?.id || `att-${staffId}-${selectedDate}`,
-          staffId,
-          date: selectedDate,
-          status: nextStatus,
-          inTime: existing?.inTime || '09:00',
-          outTime: getDefaultOutTime(existing, nextStatus),
-          ot,
-          verificationMode: existing?.verificationMode,
-          biometricVerifyMode: existing?.biometricVerifyMode,
-          notes: existing?.notes || '',
-        },
-      };
-    });
-    setHasUnsavedChanges(true);
-  };
-
   const handleMarkAllPresent = () => {
+    const confirmed = window.confirm(
+      `Mark all ${activeStaff.length} active staff as Present for ${formatDatePretty(selectedDate)}?`
+    );
+    if (!confirmed) return;
+
+    const prevRecords = Object.values(draftRecords).map((r) => ({ ...r }));
+    setPreviousMarkAllSnapshot({ date: selectedDate, records: prevRecords });
+
     const listToSave: AttendanceRecord[] = activeStaff.map((m) => {
       const existing = draftRecords[m.id];
       return {
@@ -287,7 +284,23 @@ export const AttendanceView: React.FC = () => {
       'success',
       'All Present Saved'
     );
-    setTimeout(() => setSaveSuccessNotice(null), 4000);
+  };
+
+  const handleUndoMarkAllPresent = () => {
+    if (!previousMarkAllSnapshot) return;
+    const { date, records } = previousMarkAllSnapshot;
+    const nextMap: Record<string, AttendanceRecord> = {};
+    records.forEach((r) => {
+      nextMap[r.staffId] = r;
+    });
+    if (date === selectedDate) {
+      setDraftRecords(nextMap);
+    }
+    replaceDateAttendance(date, records);
+    setPreviousMarkAllSnapshot(null);
+    setSaveSuccessNotice(null);
+    setHasUnsavedChanges(false);
+    showToast(`Reverted Mark All Present for ${formatDatePretty(date)}.`, 'info', 'Undone');
   };
 
   const handleDiscardChanges = () => {
@@ -402,9 +415,34 @@ export const AttendanceView: React.FC = () => {
       </div>
 
       {saveSuccessNotice && (
-        <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-center gap-2 animate-in fade-in">
-          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{saveSuccessNotice}</span>
+        <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-semibold flex items-center justify-between gap-3 animate-in fade-in shadow-2xs">
+          <div className="flex items-center gap-2">
+            <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{saveSuccessNotice}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {previousMarkAllSnapshot && (
+              <button
+                type="button"
+                onClick={handleUndoMarkAllPresent}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold bg-white text-rose-700 border border-rose-200 hover:bg-rose-50 transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Undo</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSaveSuccessNotice(null);
+                setPreviousMarkAllSnapshot(null);
+              }}
+              className="p-1 text-emerald-600 hover:text-emerald-900 rounded-md cursor-pointer"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -630,48 +668,79 @@ export const AttendanceView: React.FC = () => {
             </div>
           </div>
 
-          {/* Search & Filter Strip */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="relative max-w-sm w-full">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search staff in roll-call..."
-                className="w-full pl-10 pr-9 py-2 text-xs bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 shadow-2xs"
-              />
-              {searchTerm && (
-                <button
-                  type="button"
-                  onClick={() => setSearchTerm('')}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-full"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+          {/* Search & Category Filter Strip */}
+          <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 flex-1">
+              <div className="relative max-w-sm w-full">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Search staff by name, ID, role..."
+                  className="w-full pl-10 pr-9 py-2 text-xs bg-white border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 shadow-2xs"
+                />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchTerm('')}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-full"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="inline-flex items-center p-1 bg-white border border-slate-200 rounded-xl shadow-2xs">
+                {(['all', 'Hotel', 'Bakery', 'Parking'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat)}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer ${
+                      categoryFilter === cat
+                        ? 'bg-slate-900 text-white shadow-2xs'
+                        : 'text-slate-600 hover:text-slate-900 hover:bg-slate-50'
+                    }`}
+                  >
+                    {cat === 'all' ? 'All Categories' : cat}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {statusFilter !== 'all' && (
-              <div className="flex items-center gap-2 self-start sm:self-center">
-                <span className="text-xs text-slate-500 font-medium">Filtering by:</span>
+            <div className="flex items-center gap-2 self-start md:self-center">
+              <span className="text-xs text-slate-500 font-medium">
+                Showing <strong className="text-slate-800">{filteredStaff.length}</strong> of {activeStaff.length}
+              </span>
+              {statusFilter !== 'all' && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-slate-900 text-white shadow-2xs">
                   <span className="capitalize">{statusFilter}</span>
                   <button
                     type="button"
                     onClick={() => setStatusFilter('all')}
-                    className="hover:text-rose-300 ml-1"
+                    className="hover:text-rose-300 ml-1 cursor-pointer"
                     title="Clear filter"
                   >
                     ×
                   </button>
                 </span>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
-          {/* Roll Call Roster List */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden shadow-xs">
+          {/* Roll Call Roster Table */}
+          <div className="bg-white rounded-2xl border border-slate-200/90 overflow-hidden shadow-xs">
+            {/* Desktop Column Header */}
+            <div className="hidden lg:grid lg:grid-cols-[minmax(230px,1.5fr)_auto_115px_115px_120px_90px] items-center gap-3 px-4 py-3 bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+              <span>Staff Member</span>
+              <span className="text-center">Attendance Status</span>
+              <span className="text-center">In Time</span>
+              <span className="text-center">Out Time</span>
+              <span className="text-center">Early / Late</span>
+              <span className="text-center">Auto OT</span>
+            </div>
+
             <div className="divide-y divide-slate-100">
               {isLoading ? (
                 <div className="p-12 text-center text-xs text-slate-500 flex flex-col items-center justify-center">
@@ -679,7 +748,7 @@ export const AttendanceView: React.FC = () => {
                   <span>Loading attendance roster...</span>
                 </div>
               ) : filteredStaff.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-500">
+                <div className="p-10 text-center text-xs text-slate-500">
                   No staff members match the selected criteria for this roll-call.
                 </div>
               ) : (
@@ -687,18 +756,22 @@ export const AttendanceView: React.FC = () => {
                   const record = draftRecords[member.id];
                   const currentStatus = record?.status;
                   const currentOt = record?.ot || 0;
+                  const dayTiming = computeDayTimingAndDeduction(record, member);
+                  const arrivalVariance = dayTiming.variance;
 
                   return (
                     <div
                       key={member.id}
-                      className="p-4 hover:bg-slate-50/70 transition-colors flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4"
+                      className={`p-4 lg:py-3 lg:px-4 transition-colors grid grid-cols-1 lg:grid-cols-[minmax(230px,1.5fr)_auto_115px_115px_120px_90px] items-start lg:items-center gap-3 ${
+                        currentStatus ? 'hover:bg-slate-50/80 bg-white' : 'hover:bg-slate-50/80 bg-slate-50/30'
+                      }`}
                     >
                       {/* Staff Identity */}
-                      <div className="flex items-center gap-3 min-w-[220px]">
+                      <div className="flex items-center gap-3 min-w-0">
                         <StaffAvatar name={member.name} photo={member.photo} size="sm" />
-                        <div>
+                        <div className="min-w-0">
                           <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5 flex-wrap">
-                            <span>{member.name}</span>
+                            <span className="truncate">{member.name}</span>
                             <span className="font-mono text-[10px] text-slate-400 font-normal">
                               ({member.id})
                             </span>
@@ -714,114 +787,135 @@ export const AttendanceView: React.FC = () => {
                               </span>
                             )}
                           </div>
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                            {member.category && (
+                              <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-semibold text-[10px] border border-slate-200/80">
+                                {member.category}
+                              </span>
+                            )}
                             <span>{member.designation}</span>
                             <span className="text-slate-300">·</span>
-                            <span className="font-mono font-medium text-slate-700">Wage {formatCurrency(member.wage)}</span>
+                            <span className="font-mono font-medium text-slate-700">
+                              {formatCurrency(member.wage)}/d
+                            </span>
                           </div>
                         </div>
                       </div>
 
-                      {/* Attendance Status Selector (Segmented Pill Buttons) */}
-                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 w-full sm:w-auto shadow-2xs">
+                      {/* Attendance Status Selector */}
+                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 w-full lg:w-auto shadow-2xs">
                         <button
                           type="button"
                           onClick={() => handleStatusChange(member.id, 'present')}
-                          className={`flex-1 sm:flex-initial px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all btn-press ${
+                          className={`flex-1 sm:flex-initial px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all btn-press cursor-pointer ${
                             currentStatus === 'present'
                               ? 'bg-emerald-600 text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                           }`}
                         >
-                          Present (1.0)
+                          Present
                         </button>
 
                         <button
                           type="button"
                           onClick={() => handleStatusChange(member.id, 'half')}
-                          className={`flex-1 sm:flex-initial px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all btn-press ${
+                          className={`flex-1 sm:flex-initial px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all btn-press cursor-pointer ${
                             currentStatus === 'half'
                               ? 'bg-amber-600 text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                           }`}
                         >
-                          Half (0.5)
+                          Half
                         </button>
 
                         <button
                           type="button"
                           onClick={() => handleStatusChange(member.id, 'absent')}
-                          className={`flex-1 sm:flex-initial px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all btn-press ${
+                          className={`flex-1 sm:flex-initial px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all btn-press cursor-pointer ${
                             currentStatus === 'absent'
                               ? 'bg-rose-600 text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                           }`}
                         >
-                          Absent (0)
+                          Absent
                         </button>
 
                         <button
                           type="button"
                           onClick={() => handleStatusChange(member.id, 'leave')}
-                          className={`flex-1 sm:flex-initial px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all btn-press ${
+                          className={`flex-1 sm:flex-initial px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all btn-press cursor-pointer ${
                             currentStatus === 'leave'
                               ? 'bg-sky-600 text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                              : 'text-slate-600 hover:text-slate-900 hover:bg-white/60'
                           }`}
                         >
                           Leave
                         </button>
                       </div>
 
-                      {/* IN and OUT Time Inputs */}
-                      <div className="flex items-center gap-2.5 self-start lg:self-center">
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">IN:</span>
-                          <input
-                            type="time"
-                            value={record?.inTime || (currentStatus === 'present' || currentStatus === 'half' ? '09:00' : '')}
-                            onChange={(e) => handleInTimeChange(member.id, e.target.value)}
-                            className="px-2 py-1 text-xs border border-slate-200 rounded-lg font-mono bg-white text-slate-800 shadow-2xs focus:outline-hidden focus:border-emerald-600"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1.5 text-xs">
-                          <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">OUT:</span>
-                          <input
-                            type="time"
-                            value={
-                              record?.outTime ||
-                              (record?.verificationMode === 'biometric'
-                                ? ''
-                                : currentStatus === 'present'
-                                ? '18:00'
-                                : currentStatus === 'half'
-                                ? '13:30'
-                                : '')
-                            }
-                            onChange={(e) => handleOutTimeChange(member.id, e.target.value)}
-                            className="px-2 py-1 text-xs border border-slate-200 rounded-lg font-mono bg-white text-slate-800 shadow-2xs focus:outline-hidden focus:border-emerald-600"
-                          />
-                        </div>
+                      {/* IN Time */}
+                      <div className="flex items-center lg:justify-center gap-1.5 text-xs">
+                        <span className="lg:hidden text-[10px] text-slate-400 font-bold uppercase tracking-wider">IN:</span>
+                        <input
+                          type="time"
+                          value={record?.inTime || (currentStatus === 'present' || currentStatus === 'half' ? '09:00' : '')}
+                          onChange={(e) => handleInTimeChange(member.id, e.target.value)}
+                          className="w-full lg:w-auto px-2 py-1 text-xs border border-slate-200 rounded-lg font-mono bg-white text-slate-800 shadow-2xs focus:outline-hidden focus:border-emerald-600"
+                        />
                       </div>
 
-                      {/* Overtime (OT) Stepper */}
-                      <div className="flex items-center gap-2 self-start lg:self-center">
-                        <div className="flex items-center gap-1 text-xs text-slate-500">
-                          <Clock className="w-3.5 h-3.5 text-slate-400" />
-                          <span className="font-semibold">OT:</span>
-                        </div>
-                        <NumberStepper
-                          value={currentOt}
-                          onChange={(val) => handleOtChange(member.id, val)}
-                          step={0.5}
-                          min={0}
-                          max={12}
-                          size="sm"
-                          stepButtons={[
-                            { label: '+1h', delta: 1 },
-                            { label: '+2h', delta: 2 },
-                          ]}
+                      {/* OUT Time */}
+                      <div className="flex items-center lg:justify-center gap-1.5 text-xs">
+                        <span className="lg:hidden text-[10px] text-slate-400 font-bold uppercase tracking-wider">OUT:</span>
+                        <input
+                          type="time"
+                          value={
+                            record?.outTime ||
+                            (record?.verificationMode === 'biometric'
+                              ? ''
+                              : currentStatus === 'present'
+                              ? '18:00'
+                              : currentStatus === 'half'
+                              ? '13:30'
+                              : '')
+                          }
+                          onChange={(e) => handleOutTimeChange(member.id, e.target.value)}
+                          className="w-full lg:w-auto px-2 py-1 text-xs border border-slate-200 rounded-lg font-mono bg-white text-slate-800 shadow-2xs focus:outline-hidden focus:border-emerald-600"
                         />
+                      </div>
+
+                      {/* Early / Late Indicator */}
+                      <div className="flex items-center lg:justify-center gap-1.5">
+                        <span className="lg:hidden text-[10px] text-slate-400 font-bold uppercase tracking-wider">Timing:</span>
+                        {arrivalVariance?.type === 'early' ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-800 border border-sky-200 font-mono">
+                            Early {formatDurationShort(arrivalVariance.minutes)}
+                          </span>
+                        ) : arrivalVariance?.type === 'late' ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200 font-mono">
+                            Late {formatDurationShort(arrivalVariance.minutes)}
+                          </span>
+                        ) : arrivalVariance?.type === 'ontime' ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            On Time
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-mono text-slate-300">—</span>
+                        )}
+                      </div>
+
+                      {/* Auto-Calculated Overtime (OT) Read-only Display */}
+                      <div className="flex items-center lg:justify-center gap-1.5">
+                        <span className="lg:hidden text-[10px] text-slate-400 font-bold uppercase tracking-wider">OT:</span>
+                        <span
+                          className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border ${
+                            currentOt > 0
+                              ? 'bg-purple-50 text-purple-700 border-purple-200'
+                              : 'bg-slate-50 text-slate-400 border-slate-200/80'
+                          }`}
+                        >
+                          {currentOt > 0 ? `+${currentOt}h` : '0h'}
+                        </span>
                       </div>
                     </div>
                   );

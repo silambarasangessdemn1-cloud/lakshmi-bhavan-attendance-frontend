@@ -1,6 +1,7 @@
 import { AttendanceRecord, StaffMember } from '../types';
 
 export const LATE_GRACE_MINUTES = 60; // 1 hour grace before automatic salary deduction
+export const OT_GRACE_MINUTES = 30; // 30 minutes grace after shift out-time before OT starts
 
 export interface StaffShiftInfo {
   inMinutes: number;
@@ -17,6 +18,8 @@ export interface DayTimingResult {
   variance: ArrivalVariance | null;
   shiftHours: number;
   lateDeduction: number;
+  otExtraMinutes: number;
+  autoOtHours: number;
 }
 
 export function parseTimeToMinutes(time?: string): number | null {
@@ -54,8 +57,12 @@ export function getStaffShifts(staff: StaffMember): StaffShiftInfo[] {
     const outMinutes = parseTimeToMinutes(s.outTime);
     let durationHours = 8;
     if (outMinutes !== null) {
-      const diff = outMinutes >= inMinutes ? outMinutes - inMinutes : outMinutes + 1440 - inMinutes;
-      if (diff > 0) durationHours = diff / 60;
+      if (outMinutes === inMinutes) {
+        durationHours = 24;
+      } else {
+        const diff = outMinutes > inMinutes ? outMinutes - inMinutes : outMinutes + 1440 - inMinutes;
+        if (diff > 0) durationHours = diff / 60;
+      }
     }
     shifts.push({ inMinutes, outMinutes, durationHours });
   }
@@ -68,17 +75,17 @@ export function computeDayTimingAndDeduction(
   precomputedShifts?: StaffShiftInfo[]
 ): DayTimingResult {
   if (!att || (att.status !== 'present' && att.status !== 'half')) {
-    return { variance: null, shiftHours: 8, lateDeduction: 0 };
+    return { variance: null, shiftHours: 8, lateDeduction: 0, otExtraMinutes: 0, autoOtHours: 0 };
   }
 
   const shifts = precomputedShifts ?? getStaffShifts(staff);
   if (shifts.length === 0) {
-    return { variance: null, shiftHours: 8, lateDeduction: 0 };
+    return { variance: null, shiftHours: 8, lateDeduction: 0, otExtraMinutes: 0, autoOtHours: 0 };
   }
 
   const actualIn = parseTimeToMinutes(att.inTime || '09:00');
   if (actualIn === null) {
-    return { variance: null, shiftHours: 8, lateDeduction: 0 };
+    return { variance: null, shiftHours: 8, lateDeduction: 0, otExtraMinutes: 0, autoOtHours: 0 };
   }
 
   let matchedShift = shifts[0];
@@ -106,5 +113,30 @@ export function computeDayTimingAndDeduction(
     lateDeduction = Math.min(baseDayWage, Math.max(0, rawDeduction));
   }
 
-  return { variance, shiftHours: matchedShift.durationHours, lateDeduction };
+  let otExtraMinutes = 0;
+  let autoOtHours = 0;
+  const actualOut = parseTimeToMinutes(att.outTime);
+  if (actualOut !== null && matchedShift.outMinutes !== null) {
+    if (matchedShift.outMinutes === matchedShift.inMinutes) {
+      otExtraMinutes = Math.max(0, actualOut - matchedShift.outMinutes);
+    } else if (matchedShift.outMinutes < matchedShift.inMinutes) {
+      const shiftOutAdj = matchedShift.outMinutes + 1440;
+      const actualOutAdj = actualOut < matchedShift.inMinutes ? actualOut + 1440 : actualOut;
+      otExtraMinutes = Math.max(0, actualOutAdj - shiftOutAdj);
+    } else {
+      const actualOutAdj = actualOut < matchedShift.inMinutes - 60 ? actualOut + 1440 : actualOut;
+      otExtraMinutes = Math.max(0, actualOutAdj - matchedShift.outMinutes);
+    }
+    if (otExtraMinutes > OT_GRACE_MINUTES) {
+      autoOtHours = Math.round((otExtraMinutes / 60) * 100) / 100;
+    }
+  }
+
+  return {
+    variance,
+    shiftHours: matchedShift.durationHours,
+    lateDeduction,
+    otExtraMinutes,
+    autoOtHours,
+  };
 }

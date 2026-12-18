@@ -847,9 +847,16 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                     {/* Overtime (OT) */}
                     <td className="py-2.5 px-3 text-center border-r border-slate-100 font-mono">
                       {otDisplay ? (
-                        <span className="font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded text-[11px] border border-purple-200/60">
-                          {otDisplay}
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span className="font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded text-[11px] border border-purple-200/60">
+                            {otDisplay}
+                          </span>
+                          {dayTiming.otExtraMinutes > 30 && (
+                            <span className="text-[9px] font-semibold text-purple-600">
+                              +{formatDurationShort(dayTiming.otExtraMinutes)} extra
+                            </span>
+                          )}
+                        </div>
                       ) : (
                         <span className="text-slate-300 text-[11px]">—</span>
                       )}

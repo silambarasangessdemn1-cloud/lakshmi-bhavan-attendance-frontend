@@ -553,6 +553,9 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                   </div>
                 ))}
               </div>
+              <p className="text-[11px] text-slate-400">
+                For a 24-hour continuous shift, set the same In &amp; Out time (e.g. 09:00 → 09:00). The employee only scans once at start and once at finish.
+              </p>
             </div>
 
             <div>
