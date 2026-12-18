@@ -54,10 +54,18 @@ export interface User {
   updatedAt?: string;
 }
 
+export type StaffCategory = 'Hotel' | 'Bakery' | 'Parking';
+
+export interface StaffShiftTiming {
+  inTime: string;
+  outTime: string;
+}
+
 export interface StaffMember {
   id: string; // e.g. "EMP-001" or "ST001"
   name: string;
   branchId?: string; // Associated branch ID
+  category?: StaffCategory | ''; // Work category for daily attendance timing rules
   designation: string; // e.g. "Production Supervisor", "Senior Welder", "Machine Operator"
   phone: string;
   wage: number; // Daily Wage in currency
@@ -70,11 +78,16 @@ export interface StaffMember {
   monthlyLoanDeduction?: number; // Automatic monthly repayment collected from salary
   autoLoanDeduct?: boolean; // Whether repayment is automatically collected from overall monthly salary
   photo?: string; // Base64 data URL
-  biometricUserId?: string; // Numeric User ID on eSSL / ZKTeco fingerprint machine
+  biometricUserId?: string; // Numeric User ID on eSSL / ZKTeco fingerprint/face machine
+  machineFaceEnrolled?: boolean; // Face registered on eSSL / ZKTeco machine
+  machineFpEnrolled?: boolean; // Fingerprint registered on eSSL / ZKTeco machine
   aadhaarNumber?: string; // 12-digit Aadhaar Card Number
   aadhaarCard?: string; // Cloudinary URL or fallback image
   notes?: string;
   joiningDate?: string;
+  shiftInTime?: string; // Custom shift start time (HH:mm)
+  shiftOutTime?: string; // Custom shift end time (HH:mm)
+  customTimings?: StaffShiftTiming[]; // Multiple shift in/out timings
   status: 'active' | 'inactive';
 }
 
@@ -88,6 +101,7 @@ export interface AttendanceRecord {
   outTime?: string; // e.g. "18:00"
   ot: number; // OT hours (0, 0.5, 1, 1.5, etc.)
   verificationMode?: 'manual' | 'face' | 'biometric'; // How attendance was marked
+  biometricVerifyMode?: 'fingerprint' | 'face' | 'card' | 'password' | ''; // Machine verify method
   notes?: string;
 }
 
@@ -176,6 +190,8 @@ export interface PayrollCalculation {
   otRate: number;
   otEarnings: number;
   wageEarnings: number;
+  lateMinutes?: number;
+  lateDeduction?: number;
   gross: number;
   advanceMonth: number;
   outstandingLoan: number;

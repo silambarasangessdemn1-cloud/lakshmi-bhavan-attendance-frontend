@@ -52,9 +52,20 @@ export const AttendanceView: React.FC = () => {
   // Draft attendance state for selectedDate (NOT automatic save)
   const [draftRecords, setDraftRecords] = useState<Record<string, AttendanceRecord>>({});
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
+  const prevSelectedDateRef = useRef<string>(selectedDate);
+  const hasUnsavedChangesRef = useRef<boolean>(false);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
 
-  // Load saved attendance from context into draftRecords when date changes
+  // Load saved attendance from context into draftRecords when date changes,
+  // or when background polling updates attendance and there are no unsaved edits
   useEffect(() => {
+    const dateChanged = prevSelectedDateRef.current !== selectedDate;
+    prevSelectedDateRef.current = selectedDate;
+
+    if (!dateChanged && hasUnsavedChangesRef.current) {
+      return;
+    }
+
     const map: Record<string, AttendanceRecord> = {};
     attendance
       .filter((a) => a.date === selectedDate)
@@ -134,6 +145,15 @@ export const AttendanceView: React.FC = () => {
     setSelectedDate(newDate);
   };
 
+  const getDefaultOutTime = (existing: AttendanceRecord | undefined, status: AttendanceStatus): string => {
+    if (existing?.verificationMode === 'biometric') {
+      return existing?.outTime || '';
+    }
+    if (status === 'present') return existing?.outTime || '18:00';
+    if (status === 'half') return existing?.outTime || '13:30';
+    return '';
+  };
+
   // Draft updates - NOT saving automatically
   const handleStatusChange = (staffId: string, status: AttendanceStatus) => {
     setDraftRecords((prev) => {
@@ -150,12 +170,12 @@ export const AttendanceView: React.FC = () => {
               ? existing?.inTime || '09:00'
               : undefined,
           outTime:
-            status === 'present'
-              ? existing?.outTime || '18:00'
-              : status === 'half'
-              ? existing?.outTime || '13:30'
+            status === 'present' || status === 'half'
+              ? getDefaultOutTime(existing, status)
               : undefined,
           ot: existing?.ot || 0,
+          verificationMode: existing?.verificationMode,
+          biometricVerifyMode: existing?.biometricVerifyMode,
           notes: existing?.notes || '',
         },
       };
@@ -166,16 +186,19 @@ export const AttendanceView: React.FC = () => {
   const handleInTimeChange = (staffId: string, inTime: string) => {
     setDraftRecords((prev) => {
       const existing = prev[staffId];
+      const nextStatus = existing?.status || 'present';
       return {
         ...prev,
         [staffId]: {
           id: existing?.id || `att-${staffId}-${selectedDate}`,
           staffId,
           date: selectedDate,
-          status: existing?.status || 'present',
+          status: nextStatus,
           inTime,
-          outTime: existing?.outTime || '18:00',
+          outTime: getDefaultOutTime(existing, nextStatus),
           ot: existing?.ot || 0,
+          verificationMode: existing?.verificationMode,
+          biometricVerifyMode: existing?.biometricVerifyMode,
           notes: existing?.notes || '',
         },
       };
@@ -196,6 +219,8 @@ export const AttendanceView: React.FC = () => {
           inTime: existing?.inTime || '09:00',
           outTime,
           ot: existing?.ot || 0,
+          verificationMode: existing?.verificationMode,
+          biometricVerifyMode: existing?.biometricVerifyMode,
           notes: existing?.notes || '',
         },
       };
@@ -206,16 +231,19 @@ export const AttendanceView: React.FC = () => {
   const handleOtChange = (staffId: string, ot: number) => {
     setDraftRecords((prev) => {
       const existing = prev[staffId];
+      const nextStatus = existing?.status || 'present';
       return {
         ...prev,
         [staffId]: {
           id: existing?.id || `att-${staffId}-${selectedDate}`,
           staffId,
           date: selectedDate,
-          status: existing?.status || 'present',
+          status: nextStatus,
           inTime: existing?.inTime || '09:00',
-          outTime: existing?.outTime || '18:00',
+          outTime: getDefaultOutTime(existing, nextStatus),
           ot,
+          verificationMode: existing?.verificationMode,
+          biometricVerifyMode: existing?.biometricVerifyMode,
           notes: existing?.notes || '',
         },
       };
@@ -232,8 +260,13 @@ export const AttendanceView: React.FC = () => {
         date: selectedDate,
         status: 'present' as AttendanceStatus,
         inTime: existing?.inTime || '06:30',
-        outTime: existing?.outTime || '15:30',
+        outTime:
+          existing?.verificationMode === 'biometric'
+            ? existing?.outTime || ''
+            : existing?.outTime || '15:30',
         ot: existing?.ot || 0,
+        verificationMode: existing?.verificationMode,
+        biometricVerifyMode: existing?.biometricVerifyMode,
         notes: existing?.notes || 'Marked present (All-in)',
       };
     });
@@ -311,6 +344,8 @@ export const AttendanceView: React.FC = () => {
           inTime: rec.inTime,
           outTime: rec.outTime,
           ot: rec.ot || 0,
+          verificationMode: rec.verificationMode,
+          biometricVerifyMode: rec.biometricVerifyMode,
         });
       }
     }
@@ -662,11 +697,22 @@ export const AttendanceView: React.FC = () => {
                       <div className="flex items-center gap-3 min-w-[220px]">
                         <StaffAvatar name={member.name} photo={member.photo} size="sm" />
                         <div>
-                          <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
+                          <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5 flex-wrap">
                             <span>{member.name}</span>
                             <span className="font-mono text-[10px] text-slate-400 font-normal">
                               ({member.id})
                             </span>
+                            {record?.verificationMode === 'biometric' && (
+                              <span
+                                className={`inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-bold uppercase border ${
+                                  record.biometricVerifyMode === 'face'
+                                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                }`}
+                              >
+                                {record.biometricVerifyMode === 'face' ? 'Face ID' : 'Biometric'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5">
                             <span>{member.designation}</span>
@@ -742,7 +788,16 @@ export const AttendanceView: React.FC = () => {
                           <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">OUT:</span>
                           <input
                             type="time"
-                            value={record?.outTime || (currentStatus === 'present' ? '18:00' : currentStatus === 'half' ? '13:30' : '')}
+                            value={
+                              record?.outTime ||
+                              (record?.verificationMode === 'biometric'
+                                ? ''
+                                : currentStatus === 'present'
+                                ? '18:00'
+                                : currentStatus === 'half'
+                                ? '13:30'
+                                : '')
+                            }
                             onChange={(e) => handleOutTimeChange(member.id, e.target.value)}
                             className="px-2 py-1 text-xs border border-slate-200 rounded-lg font-mono bg-white text-slate-800 shadow-2xs focus:outline-hidden focus:border-emerald-600"
                           />

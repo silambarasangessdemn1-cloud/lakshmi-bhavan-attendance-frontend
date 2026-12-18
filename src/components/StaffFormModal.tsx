@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2, Fingerprint } from 'lucide-react';
-import { StaffMember } from '../types';
+import { X, Upload, Camera, Trash2, Calculator, Check, AlertCircle, Building2, FileText, Image as ImageIcon, Loader2, Fingerprint, Plus } from 'lucide-react';
+import { StaffMember, StaffCategory, StaffShiftTiming } from '../types';
 import { useStaff } from '../context/StaffContext';
 import { useAuth } from '../context/AuthContext';
 import { StaffAvatar } from './StaffAvatar';
@@ -32,6 +32,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
     id: '',
     name: '',
     branchId: defaultBranchId,
+    category: '',
     designation: '',
     phone: '',
     wage: 800,
@@ -46,6 +47,9 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
     notes: '',
     photo: '',
     biometricUserId: '',
+    shiftInTime: '',
+    shiftOutTime: '',
+    customTimings: [{ inTime: '', outTime: '' }],
     joiningDate: getTodayDateString(),
     status: 'active',
   });
@@ -54,10 +58,21 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
 
   useEffect(() => {
     if (staffToEdit) {
+      const existingTimings: StaffShiftTiming[] =
+        Array.isArray(staffToEdit.customTimings) && staffToEdit.customTimings.length > 0
+          ? staffToEdit.customTimings.map((t) => ({ inTime: t.inTime || '', outTime: t.outTime || '' }))
+          : staffToEdit.shiftInTime || staffToEdit.shiftOutTime
+          ? [{ inTime: staffToEdit.shiftInTime || '', outTime: staffToEdit.shiftOutTime || '' }]
+          : [{ inTime: '', outTime: '' }];
+
       setFormData({
         ...staffToEdit,
         branchId: staffToEdit.branchId || defaultBranchId,
+        category: staffToEdit.category || '',
         biometricUserId: staffToEdit.biometricUserId || '',
+        shiftInTime: staffToEdit.shiftInTime || '',
+        shiftOutTime: staffToEdit.shiftOutTime || '',
+        customTimings: existingTimings,
         monthlyLoanDeduction: staffToEdit.monthlyLoanDeduction || 0,
         autoLoanDeduct: staffToEdit.autoLoanDeduct !== false,
       });
@@ -66,6 +81,7 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
         id: '',
         name: '',
         branchId: defaultBranchId,
+        category: '',
         designation: '',
         phone: '',
         wage: 800,
@@ -82,6 +98,9 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
         notes: '',
         photo: '',
         biometricUserId: '',
+        shiftInTime: '',
+        shiftOutTime: '',
+        customTimings: [{ inTime: '', outTime: '' }],
         joiningDate: getTodayDateString(),
         status: 'active',
       });
@@ -212,15 +231,27 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       setError('Staff Name is required.');
       return;
     }
+    if (!formData.category) {
+      setError('Please select a Category (Hotel, Bakery, or Parking).');
+      return;
+    }
     if (Number(formData.wage) < 0) {
       setError('Daily wage cannot be negative.');
       return;
     }
 
+    const cleanedTimings = (formData.customTimings || [])
+      .map((t) => ({
+        inTime: (t.inTime || '').trim(),
+        outTime: (t.outTime || '').trim(),
+      }))
+      .filter((t) => t.inTime || t.outTime);
+
     const payload: StaffMember = {
       id: trimmedId,
       name: trimmedName,
       branchId: formData.branchId || defaultBranchId,
+      category: formData.category as StaffCategory,
       designation: (formData.designation || 'Staff').trim(),
       phone: (formData.phone || '').trim(),
       wage: Number(formData.wage) || 0,
@@ -235,8 +266,12 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
       aadhaarNumber: (formData.aadhaarNumber || '').trim(),
       aadhaarCard: formData.aadhaarCard || '',
       photo: formData.photo || '',
+      biometricUserId: (formData.biometricUserId || '').trim(),
       notes: (formData.notes || '').trim(),
       joiningDate: formData.joiningDate || getTodayDateString(),
+      customTimings: cleanedTimings,
+      shiftInTime: cleanedTimings[0]?.inTime || '',
+      shiftOutTime: cleanedTimings[0]?.outTime || '',
       status: formData.status || 'active',
     };
 
@@ -365,16 +400,26 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
               <div className="mt-2.5 pt-2.5 border-t border-slate-200/80 flex flex-wrap items-center gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
                   <Fingerprint className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span>Biometric Machine ID:</span>
+                  <span>Biometric Machine ID (FP / Face):</span>
                 </div>
                 <input
                   type="text"
                   value={formData.biometricUserId || ''}
                   onChange={(e) => setFormData({ ...formData, biometricUserId: e.target.value.trimStart() })}
                   onBlur={(e) => setFormData({ ...formData, biometricUserId: e.target.value.trim() })}
-                  placeholder="e.g. 1, 2, 15 (from eSSL X2008)"
+                  placeholder="e.g. 1, 2, 15 (from eSSL Machine)"
                   className="px-2.5 py-1 text-xs font-mono border border-slate-300 rounded-lg bg-white text-slate-900 focus:ring-2 focus:ring-emerald-500 outline-none w-52"
                 />
+                {staffToEdit?.machineFaceEnrolled && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    Face Registered
+                  </span>
+                )}
+                {staffToEdit?.machineFpEnrolled && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    FP Registered
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -409,6 +454,106 @@ export const StaffFormModal: React.FC<StaffFormModalProps> = ({
                 )}
               </div>
             )}
+
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Category <span className="text-rose-500">*</span>
+              </label>
+              <select
+                required
+                value={formData.category || ''}
+                onChange={(e) => setFormData({ ...formData, category: e.target.value as StaffCategory | '' })}
+                className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+              >
+                <option value="">Select category...</option>
+                <option value="Hotel">Hotel</option>
+                <option value="Bakery">Bakery</option>
+                <option value="Parking">Parking</option>
+              </select>
+            </div>
+
+            <div className="sm:col-span-2 space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Custom Shift Timings (In Time & Out Time)
+                </label>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFormData((prev) => ({
+                      ...prev,
+                      customTimings: [...(prev.customTimings || []), { inTime: '', outTime: '' }],
+                    }))
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Shift</span>
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {(formData.customTimings && formData.customTimings.length > 0
+                  ? formData.customTimings
+                  : [{ inTime: '', outTime: '' }]
+                ).map((shift, idx) => (
+                  <div
+                    key={idx}
+                    className="grid grid-cols-1 sm:grid-cols-[auto_1fr_1fr_auto] items-center gap-2 p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg"
+                  >
+                    <span className="text-xs font-semibold text-slate-500 px-1">
+                      Shift {idx + 1}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase">In:</span>
+                      <input
+                        type="time"
+                        value={shift.inTime || ''}
+                        onChange={(e) => {
+                          const next = [...(formData.customTimings || [{ inTime: '', outTime: '' }])];
+                          next[idx] = { ...next[idx], inTime: e.target.value };
+                          setFormData({ ...formData, customTimings: next });
+                        }}
+                        className="w-full px-2.5 py-1.5 text-sm font-mono border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase">Out:</span>
+                      <input
+                        type="time"
+                        value={shift.outTime || ''}
+                        onChange={(e) => {
+                          const next = [...(formData.customTimings || [{ inTime: '', outTime: '' }])];
+                          next[idx] = { ...next[idx], outTime: e.target.value };
+                          setFormData({ ...formData, customTimings: next });
+                        }}
+                        className="w-full px-2.5 py-1.5 text-sm font-mono border border-slate-200 rounded-lg bg-white text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const current = formData.customTimings || [];
+                        if (current.length <= 1) {
+                          setFormData({ ...formData, customTimings: [{ inTime: '', outTime: '' }] });
+                        } else {
+                          setFormData({
+                            ...formData,
+                            customTimings: current.filter((_, i) => i !== idx),
+                          });
+                        }
+                      }}
+                      className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors justify-self-end cursor-pointer"
+                      title={
+                        (formData.customTimings?.length || 0) <= 1 ? 'Clear shift timing' : 'Remove shift'
+                      }
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
 
             <div>
               <div className="flex items-center justify-between mb-1">

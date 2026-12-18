@@ -33,6 +33,11 @@ import {
   formatDatePretty,
   getTodayDateString,
 } from '../utils/formatters';
+import {
+  computeDayTimingAndDeduction,
+  formatDurationShort,
+  getStaffShifts,
+} from '../utils/attendanceTiming';
 
 interface StaffLedgerSheetProps {
   staff: StaffMember;
@@ -78,6 +83,28 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
   const daysArray = Array.from({ length: daysInMonth }, (_, i) => i + 1);
 
   const monthAttendance = getAttendanceForStaffAndMonth(staff.id, month);
+  const staffShifts = useMemo(() => getStaffShifts(staff), [staff]);
+  const arrivalTotals = useMemo(() => {
+    let earlyDays = 0;
+    let totalEarlyMinutes = 0;
+    let lateDays = 0;
+    let totalLateMinutes = 0;
+    let totalLateDeduction = 0;
+
+    for (const att of monthAttendance) {
+      const timing = computeDayTimingAndDeduction(att, staff, staffShifts);
+      if (!timing.variance) continue;
+      if (timing.variance.type === 'early') {
+        earlyDays++;
+        totalEarlyMinutes += timing.variance.minutes;
+      } else if (timing.variance.type === 'late') {
+        lateDays++;
+        totalLateMinutes += timing.variance.minutes;
+        totalLateDeduction += timing.lateDeduction;
+      }
+    }
+    return { earlyDays, totalEarlyMinutes, lateDays, totalLateMinutes, totalLateDeduction };
+  }, [monthAttendance, staff, staffShifts]);
   const loanAdvanceEntries = getStaffLoanAdvanceEntries(staff.id).filter(
     (e) => e.month === month
   );
@@ -160,16 +187,18 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
       let dPresent = 0;
       let dHalf = 0;
       let mOtHours = 0;
+      let mLateDeduct = 0;
       recs.forEach((r) => {
         if (r.status === 'present') dPresent += 1;
         else if (r.status === 'half') dHalf += 1;
         mOtHours += Number(r.ot) || 0;
+        mLateDeduct += computeDayTimingAndDeduction(r, staff, staffShifts).lateDeduction;
       });
 
       const effectiveDays = dPresent + dHalf * 0.5;
       const wageEarnings = effectiveDays * dailyWage;
       const otEarnings = mOtHours * otRate;
-      const gross = wageEarnings + otEarnings;
+      const gross = Math.max(0, wageEarnings + otEarnings - mLateDeduct);
 
       if (gross <= 0) continue;
 
@@ -401,7 +430,7 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
   }, [resolvedTarget, activeSettlementNet, isEditing, existingPayment?.id]);
 
   return (
-    <div className="bg-white text-slate-800 rounded-2xl border border-slate-200/80 shadow-xs p-5 sm:p-7 space-y-6 max-w-5xl mx-auto font-sans">
+    <div className="bg-white text-slate-800 rounded-2xl border border-slate-200/80 shadow-xs p-5 sm:p-7 space-y-6 w-full mx-auto font-sans">
       {/* ─────────────────────────────────────────────────────────────
           1. EXECUTIVE DOCUMENT HEADER
       ───────────────────────────────────────────────────────────── */}
@@ -515,6 +544,12 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
             </span>
             <p className="text-[11px] text-emerald-700 font-medium mt-1">
               {effectiveWorkDays} days worked + {totalOtHours}h OT
+              {arrivalTotals.totalLateDeduction > 0 && (
+                <span className="text-rose-600 font-semibold">
+                  {' '}
+                  − {formatCurrency(arrivalTotals.totalLateDeduction)} late
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -562,6 +597,16 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
             <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200 text-[11px]">
               {absentDays} Absent
             </span>
+            {arrivalTotals.earlyDays > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200 text-[11px]">
+                {arrivalTotals.earlyDays} Early ({formatDurationShort(arrivalTotals.totalEarlyMinutes)})
+              </span>
+            )}
+            {arrivalTotals.lateDays > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-orange-50 text-orange-800 border border-orange-200 text-[11px]">
+                {arrivalTotals.lateDays} Late ({formatDurationShort(arrivalTotals.totalLateMinutes)})
+              </span>
+            )}
           </div>
         </div>
 
@@ -618,6 +663,12 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                 <th className="py-3 px-3 text-center w-20 border-r border-slate-200/80">
                   Out Time
                 </th>
+                <th className="py-3 px-3 text-center w-24 border-r border-slate-200/80 text-sky-800">
+                  Early
+                </th>
+                <th className="py-3 px-3 text-center w-24 border-r border-slate-200/80 text-rose-800">
+                  Late
+                </th>
                 <th className="py-3 px-3.5 text-center min-w-[110px] border-r border-slate-200/80">
                   Status
                 </th>
@@ -666,13 +717,19 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
 
                 const outDisplay =
                   att?.outTime ||
-                  (att?.status === 'present'
+                  (att?.verificationMode === 'biometric'
+                    ? '—'
+                    : att?.status === 'present'
                     ? '18:00'
                     : att?.status === 'half'
                     ? '13:30'
                     : '—');
 
                 const otDisplay = att && Number(att.ot) > 0 ? `+${att.ot}h` : '';
+                const dayTiming = computeDayTimingAndDeduction(att, staff, staffShifts);
+                const arrivalVariance = dayTiming.variance;
+                const lateDeduction = dayTiming.lateDeduction;
+                dailyEarn = Math.max(0, dailyEarn - lateDeduction);
 
                 return (
                   <tr
@@ -710,19 +767,66 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                       {outDisplay}
                     </td>
 
+                    {/* Early */}
+                    <td className="py-2.5 px-3 text-center border-r border-slate-100">
+                      {arrivalVariance?.type === 'early' ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-800 border border-sky-200 font-mono">
+                          {formatDurationShort(arrivalVariance.minutes)}
+                        </span>
+                      ) : arrivalVariance?.type === 'ontime' ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          On Time
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-mono text-slate-300">—</span>
+                      )}
+                    </td>
+
+                    {/* Late */}
+                    <td className="py-2.5 px-3 text-center border-r border-slate-100">
+                      {arrivalVariance?.type === 'late' ? (
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200 font-mono">
+                            {formatDurationShort(arrivalVariance.minutes)}
+                          </span>
+                          {lateDeduction > 0 && (
+                            <span className="text-[10px] font-bold font-mono text-rose-600">
+                              -{formatCurrency(lateDeduction)}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-mono text-slate-300">—</span>
+                      )}
+                    </td>
+
                     {/* Status Pill */}
                     <td className="py-2.5 px-3.5 text-center border-r border-slate-100">
                       {att?.status === 'present' && (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                          <span>Present</span>
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                            <span>Present</span>
+                          </span>
+                          {att.verificationMode === 'biometric' && att.biometricVerifyMode === 'face' && (
+                            <span className="text-[9px] font-bold uppercase text-indigo-700">
+                              Face ID
+                            </span>
+                          )}
+                        </div>
                       )}
                       {att?.status === 'half' && (
-                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                          <Clock className="w-3 h-3 text-amber-600" />
-                          <span>Half-Day</span>
-                        </span>
+                        <div className="inline-flex flex-col items-center gap-0.5">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                            <Clock className="w-3 h-3 text-amber-600" />
+                            <span>Half-Day</span>
+                          </span>
+                          {att.verificationMode === 'biometric' && att.biometricVerifyMode === 'face' && (
+                            <span className="text-[9px] font-bold uppercase text-indigo-700">
+                              Face ID
+                            </span>
+                          )}
+                        </div>
                       )}
                       {att?.status === 'absent' && (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-50 text-rose-800 border border-rose-200">
@@ -784,6 +888,31 @@ export const StaffLedgerSheet: React.FC<StaffLedgerSheetProps> = ({
                       {effectiveWorkDays} Net Days
                     </span>
                   </div>
+                </td>
+                <td className="py-3 px-3 text-center border-r border-slate-800 font-mono text-[11px]">
+                  {arrivalTotals.earlyDays > 0 ? (
+                    <span className="text-sky-300">
+                      {arrivalTotals.earlyDays}d · {formatDurationShort(arrivalTotals.totalEarlyMinutes)}
+                    </span>
+                  ) : (
+                    <span className="text-slate-500">—</span>
+                  )}
+                </td>
+                <td className="py-3 px-3 text-center border-r border-slate-800 font-mono text-[11px]">
+                  {arrivalTotals.lateDays > 0 ? (
+                    <div className="flex flex-col items-center gap-0.5">
+                      <span className="text-rose-300">
+                        {arrivalTotals.lateDays}d · {formatDurationShort(arrivalTotals.totalLateMinutes)}
+                      </span>
+                      {arrivalTotals.totalLateDeduction > 0 && (
+                        <span className="text-[10px] text-rose-400 font-bold">
+                          -{formatCurrency(arrivalTotals.totalLateDeduction)}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-slate-500">—</span>
+                  )}
                 </td>
                 <td className="py-3 px-3.5 text-center border-r border-slate-800">
                   <span className="text-emerald-300 font-mono text-[11px]">

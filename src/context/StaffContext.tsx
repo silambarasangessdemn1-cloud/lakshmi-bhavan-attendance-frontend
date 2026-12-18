@@ -13,6 +13,7 @@ import { defaultCompanySettings } from '../utils/companyDefaults';
 import { getCurrentMonth } from '../utils/formatters';
 import { ToastMessage, ToastType } from '../components/ToastNotification';
 import { api, getAuthToken } from '../services/api';
+import { computeDayTimingAndDeduction, getStaffShifts } from '../utils/attendanceTiming';
 
 interface StaffContextType {
   staff: StaffMember[];
@@ -630,21 +631,29 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!member) return null;
 
     const monthRecords = getAttendanceForStaffAndMonth(staffId, month);
+    const staffShifts = getStaffShifts(member);
     let daysCount = 0;
     let halfDaysCount = 0;
     let otHours = 0;
+    let lateMinutes = 0;
+    let lateDeduction = 0;
 
     monthRecords.forEach((rec) => {
       if (rec.status === 'present') daysCount += 1;
       else if (rec.status === 'half') halfDaysCount += 1;
       otHours += Number(rec.ot) || 0;
+      const timing = computeDayTimingAndDeduction(rec, member, staffShifts);
+      if (timing.variance?.type === 'late') {
+        lateMinutes += timing.variance.minutes;
+      }
+      lateDeduction += timing.lateDeduction;
     });
 
     const effectiveDays = daysCount + halfDaysCount * 0.5;
     const wageEarnings = effectiveDays * (Number(member.wage) || 0);
     const otRate = Number(member.otRate) || 0;
     const otEarnings = otHours * otRate;
-    const gross = wageEarnings + otEarnings;
+    const gross = Math.max(0, wageEarnings + otEarnings - lateDeduction);
 
     const monthPayment = payments.find((p) => p.staffId === staffId && p.month === month);
     const directAdvance = getStaffAdvancesForMonth(staffId, month);
@@ -689,6 +698,8 @@ export const StaffProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       otRate,
       otEarnings,
       wageEarnings,
+      lateMinutes,
+      lateDeduction,
       gross,
       advanceMonth,
       outstandingLoan,
